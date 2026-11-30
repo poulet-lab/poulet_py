@@ -5,7 +5,7 @@ try:
     from pydantic import BaseModel, Field, model_validator
 
     from poulet_py import BaseTrigger
-    from poulet_py.utils.stimulator import Trial
+    from poulet_py.utils.experiment import Trial
 
 except ImportError as e:
     raise ImportError("""

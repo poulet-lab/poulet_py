@@ -3,8 +3,9 @@ try:
 
     from pydantic import PrivateAttr
 
-    from poulet_py import BaseEvent, BaseSink
-    from poulet_py.utils.stimulator import Trial
+    from poulet_py import BaseSink
+    from poulet_py.io.eventing import Event
+    from poulet_py.utils.experiment import Trial
 
 except ImportError as e:
     raise ImportError("""
@@ -36,7 +37,7 @@ class BaseMonitor(BaseSink):
     def _close(self) -> None:
         pass
 
-    def _on_event(self, event: BaseEvent) -> None:
+    def _on_event(self, event: Event) -> None:
         pass
 
     def check_trial(self, trial: Trial) -> Trial | None:

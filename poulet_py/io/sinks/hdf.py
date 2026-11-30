@@ -6,7 +6,8 @@ try:
     from numpy import ndarray
     from pydantic import Field, PrivateAttr
 
-    from poulet_py import BaseEvent, BaseSink, SinkEvent, dumps
+    from poulet_py import BaseSink, dumps
+    from poulet_py.io.eventing import Event
 
 except ImportError as e:
     raise ImportError("""
@@ -31,7 +32,7 @@ class HDFSink(BaseSink):
     _h5file: File = PrivateAttr()
     _sources: dict = PrivateAttr(default_factory=dict)
 
-    def _open(self):
+    def _open(self) -> None:
         path = Path(self.file)
 
         if path.exists():
@@ -40,7 +41,7 @@ class HDFSink(BaseSink):
         self._h5file = File(self.file, "w", libver="latest")
         self._write_meta(self._h5file, self.meta)
 
-    def _close(self):
+    def _close(self) -> None:
         if self._h5file:
             for src in self._sources.values():
                 if src["dataset"]:
@@ -53,11 +54,11 @@ class HDFSink(BaseSink):
 
         self._sources.clear()
 
-    def _write_meta(self, part: File | Group | Dataset, meta: dict[str, Any]):
+    def _write_meta(self, part: File | Group | Dataset, meta: dict[str, Any]) -> None:
         for k, v in meta.items():
             part.attrs[k] = dumps(v)
 
-    def _init_source(self, event: SinkEvent):
+    def _init_source(self, event: Event) -> None:
         name = event.name
         if name in self._sources:
             return
@@ -70,7 +71,7 @@ class HDFSink(BaseSink):
             "meta": event.meta,
         }
 
-    def _init_dataset(self, src_name: str, array: ndarray):
+    def _init_dataset(self, src_name: str, array: ndarray) -> None:
         src = self._sources[src_name]
 
         if src["dataset"] is not None:
@@ -101,7 +102,7 @@ class HDFSink(BaseSink):
         src["capacity"] = initial_capacity
         src["fixed_shape"] = fixed_shape
 
-    def _grow_if_needed(self, src, append_len):
+    def _grow_if_needed(self, src, append_len) -> None:
         required = src["size"] + append_len
         if required <= src["capacity"]:
             return
@@ -112,34 +113,33 @@ class HDFSink(BaseSink):
         src["dataset"].resize(new_shape)
         src["capacity"] = new_capacity
 
-    def _on_event(self, event: BaseEvent):
-        if isinstance(event, SinkEvent):
-            name = event.name
-            self._init_source(event)
+    def _on_event(self, event: Event) -> None:
+        name = event.name
+        self._init_source(event)
 
-            array = event.payload
+        array = event.payload
 
-            if not isinstance(array, ndarray):
-                return
+        if not isinstance(array, ndarray):
+            return
 
-            arr = array.reshape(1) if array.ndim == 0 else array
+        arr = array.reshape(1) if array.ndim == 0 else array
 
-            self._init_dataset(name, arr)
+        self._init_dataset(name, arr)
 
-            src = self._sources[name]
+        src = self._sources[name]
 
-            if arr.shape[1:] != src["fixed_shape"]:
-                raise ValueError(
-                    f"Shape mismatch for source '{name}'. "
-                    f"Expected (*, {src['fixed_shape']}), "
-                    f"got {arr.shape}"
-                )
+        if arr.shape[1:] != src["fixed_shape"]:
+            raise ValueError(
+                f"Shape mismatch for source '{name}'. "
+                f"Expected (*, {src['fixed_shape']}), "
+                f"got {arr.shape}"
+            )
 
-            append_len = arr.shape[0]
-            self._grow_if_needed(src, append_len)
+        append_len = arr.shape[0]
+        self._grow_if_needed(src, append_len)
 
-            start = src["size"]
-            end = start + append_len
+        start = src["size"]
+        end = start + append_len
 
-            src["dataset"][start:end] = arr
-            src["size"] = end
+        src["dataset"][start:end] = arr
+        src["size"] = end

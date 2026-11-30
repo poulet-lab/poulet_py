@@ -42,8 +42,14 @@ Usage Examples
 """
 
 from dotenv import find_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, IPvAnyAddress
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ZeroMQ(BaseModel):
+    ip: IPvAnyAddress = Field(default="*")
+    pub_port: int = Field(default=5556)
+    sub_port: int = Field(default=5557)
 
 
 class Log(BaseModel):
@@ -69,6 +75,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    zeromq: ZeroMQ = Field(default_factory=ZeroMQ, description="ZeroMQ settings for eventing")
     log: Log = Field(default_factory=Log, description="Logging configuration settings")
 
 

@@ -13,8 +13,8 @@ try:
     from prompt_toolkit.shortcuts.progress_bar import ProgressBar
     from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
-    from poulet_py import LOGGER, BaseSink, BaseSource, EventBus, precise_sleep, repeat
-    from poulet_py.utils.stimulator import BaseMonitor, Block, MonitorCommands, Trial
+    from poulet_py import LOGGER, BaseSink, BaseSource, precise_sleep, repeat
+    from poulet_py.utils.experiment import BaseMonitor, Block, MonitorCommands, Trial
 
 except ImportError as e:
     raise ImportError("""
@@ -54,9 +54,6 @@ class Session(BaseModel):
     sinks: Sequence[BaseSink] = Field(..., description="Sinks for the stimulator")
     monitor: BaseMonitor | None = Field(default=None)
 
-    _bus: EventBus = PrivateAttr(default_factory=EventBus)
-    _external_bus: bool = PrivateAttr(default=False)
-
     _is_open: bool = PrivateAttr(default=False)
     _started: Event = PrivateAttr(default_factory=Event)
     _paused: Event = PrivateAttr(default_factory=Event)
@@ -95,18 +92,6 @@ class Session(BaseModel):
             return choice(isi)
         return isi
 
-    @property
-    def bus(self) -> EventBus:
-        return self._bus
-
-    @bus.setter
-    def bus(self, value: EventBus) -> None:
-        if self._is_open:
-            raise RuntimeError("Cannot change bus while stimulator is open")
-
-        self._bus = value
-        self._external_bus = True
-
     def open(self) -> None:
         """
         Open all connections and prepare stimulator for execution.
@@ -123,22 +108,16 @@ class Session(BaseModel):
         if self._is_open:
             return
 
-        if not self._external_bus:
-            self.bus.open()
-
         self._barrier = Barrier(len(self.sources))
 
         for source in self.sources:
-            source.bus = self.bus
             source.open()
             source.barrier = self._barrier
 
         for sink in self.sinks:
-            sink.bus = self.bus
             sink.open()
 
         if self.monitor:
-            self.monitor.bus = self.bus
             self.monitor.open()
 
         self._key_bindings = self._create_key_bindings()
@@ -173,9 +152,6 @@ class Session(BaseModel):
         for source in self.sources:
             source.barrier = None
             source.close()
-
-        if not self._external_bus:
-            self.bus.close()
 
     def run(self) -> None:
         """
