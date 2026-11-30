@@ -43,9 +43,9 @@ class MQBroker(BaseModel):
         try:
             self._context = Context()
             self._pub_socket = self._context.socket(XSUB)
-            self._pub_socket.bind(f"tcp://{str(self.ip)}:{self.pub_port}")
+            self._pub_socket.bind(f"tcp://{self.ip!s}:{self.pub_port}")
             self._sub_socket = self._context.socket(XPUB)
-            self._sub_socket.bind(f"tcp://{str(self.ip)}:{self.sub_port}")
+            self._sub_socket.bind(f"tcp://{self.ip!s}:{self.sub_port}")
 
             proxy(self._pub_socket, self._sub_socket)
         except Exception as e:
@@ -83,7 +83,7 @@ class MQPublisher(BaseModel):
     def open(self) -> None:
         self._context = Context()
         self._socket = self._context.socket(PUB)
-        self._socket.connect(f"tcp://{str(self.ip)}:{self.port}")
+        self._socket.connect(f"tcp://{self.ip!s}:{self.port}")
 
     def close(self) -> None:
         if hasattr(self, "_socket"):
@@ -118,7 +118,7 @@ class MQSubscriber(BaseModel):
         self._context = Context()
 
         self._socket = self._context.socket(PULL)
-        self._socket.connect(f"tcp://{str(self.ip)}:{self.port}")
+        self._socket.connect(f"tcp://{self.ip!s}:{self.port}")
 
     def close(self) -> None:
         if hasattr(self, "_socket"):
