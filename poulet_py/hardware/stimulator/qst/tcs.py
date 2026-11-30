@@ -6,9 +6,6 @@ via serial interface, including temperature monitoring, stimulus presentation,
 and calibration functionality.
 """
 
-from typing import Any
-
-
 try:
     from collections import deque
     from re import Match, Pattern, compile
