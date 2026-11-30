@@ -4,7 +4,7 @@ try:
     from pydantic import PrivateAttr
 
     from poulet_py import BaseEvent, BaseSink
-    from poulet_py.utils.stimulator import Trial
+    from poulet_py.utils.experiment import Trial
 
 except ImportError as e:
     raise ImportError("""

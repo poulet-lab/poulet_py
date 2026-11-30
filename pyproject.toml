@@ -74,11 +74,6 @@ camera = [
   "pypylon<=26.10",
   "opencv-python<=5.0.0.93",
   "numpy<=2.5.4",
-  "scipy<=1.18.1",
-  "matplotlib<=3.11.2",
-  "h5py<=3.16.0",
-  "keyboard<=0.13.5",
-  "pywin32<=312; platform_system == 'Windows'",
   "pythonnet<=3.1.0; platform_system == 'Windows'",
   "pyGigEVision<=0.2.3",
 ]

@@ -41,6 +41,8 @@ Usage Examples
     >>> print(custom_settings.log.file)  # Output: "/custom/path.log"
 """
 
+from platform import system
+
 from dotenv import find_dotenv
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -69,6 +71,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+    system: str = Field(default_factory=system)
     log: Log = Field(default_factory=Log, description="Logging configuration settings")
 
 

@@ -1,44 +1,56 @@
-try:
-    from ctypes import (
-        POINTER,
-        Structure,
-        byref,
-        c_bool,
-        c_char,
-        c_int,
-        c_long,
-        c_size_t,
-        c_ubyte,
-        c_uint,
-        c_uint8,
-        c_uint16,
-        c_uint32,
-        c_ulong,
-        c_ushort,
-        c_void_p,
-        cdll,
-        create_string_buffer,
-    )
-    from enum import IntEnum
-    from platform import system
-    from typing import Any
+from ctypes import (
+    POINTER,
+    Structure,
+    byref,
+    c_bool,
+    c_char,
+    c_char_p,
+    c_int,
+    c_long,
+    c_size_t,
+    c_ubyte,
+    c_uint,
+    c_uint8,
+    c_uint16,
+    c_uint32,
+    c_ulong,
+    c_void_p,
+    cast,
+    cdll,
+    sizeof,
+)
+from enum import IntEnum
+from platform import system
+from typing import Any
 
-    from poulet_py import LOGGER
-except ImportError as e:
-    raise ImportError("""
-Missing 'camera' module. Install options:
-- Dedicated:    pip install poulet_py[camera]
-- Module:       pip install poulet_py[hardware]
-- Full:         pip install poulet_py[all]
-""") from e
+# ---------------------------------------------------------------------------- libuvc loading
 
 
-if system() == "Darwin":
-    libuvc = cdll.LoadLibrary("libuvc.dylib")
-elif system() == "Linux":
-    libuvc = cdll.LoadLibrary("libuvc.so")
-else:
-    libuvc = cdll.LoadLibrary("libuvc")
+class _MissingLibuvc:
+    """Stand-in used when libuvc cannot be loaded (e.g. Windows, which uses the LeptonUVC SDK).
+
+    Importing this module always works; the error is raised on first use of libuvc.
+    """
+
+    def __init__(self, error: OSError) -> None:
+        self._error = error
+
+    def __getattr__(self, name: str) -> Any:
+        raise OSError(f"libuvc is unavailable ({self._error})") from self._error
+
+
+def _load_libuvc() -> Any:
+    name = {"Darwin": "libuvc.dylib", "Linux": "libuvc.so"}.get(system(), "libuvc")
+    try:
+        lib = cdll.LoadLibrary(name)
+    except OSError as e:
+        return _MissingLibuvc(e)
+
+    lib.uvc_get_format_descs.restype = POINTER(UvcFormatDesc)
+    return lib
+
+
+# ---------------------------------------------------------------------------- libuvc structs
 
 
 class UvcContext(Structure):
@@ -93,37 +105,20 @@ UvcFrameDesc._fields_ = [
     ("parent", POINTER(UvcFormatDesc)),
     ("prev", POINTER(UvcFrameDesc)),
     ("next", POINTER(UvcFrameDesc)),
-    # /** Type of frame, such as JPEG frame or uncompressed frme */
-    (
-        "bDescriptorSubtype",
-        c_uint,
-    ),  # enum uvc_vs_desc_subtype bDescriptorSubtype;
-    # /** Index of the frame within the list of specs available for this format */
+    ("bDescriptorSubtype", c_uint),
     ("bFrameIndex", c_uint8),
     ("bmCapabilities", c_uint8),
-    # /** Image width */
     ("wWidth", c_uint16),
-    # /** Image height */
     ("wHeight", c_uint16),
-    # /** Bitrate of corresponding stream at minimal frame rate */
     ("dwMinBitRate", c_uint32),
-    # /** Bitrate of corresponding stream at maximal frame rate */
     ("dwMaxBitRate", c_uint32),
-    # /** Maximum number of bytes for a video frame */
     ("dwMaxVideoFrameBufferSize", c_uint32),
-    # /** Default frame interval (in 100ns units) */
-    ("dwDefaultFrameInterval", c_uint32),
-    # /** Minimum frame interval for continuous mode (100ns units) */
+    ("dwDefaultFrameInterval", c_uint32),  # 100 ns units
     ("dwMinFrameInterval", c_uint32),
-    # /** Maximum frame interval for continuous mode (100ns units) */
     ("dwMaxFrameInterval", c_uint32),
-    # /** Granularity of frame interval range for continuous mode (100ns) */
     ("dwFrameIntervalStep", c_uint32),
-    # /** Frame intervals */
     ("bFrameIntervalType", c_uint8),
-    # /** number of bytes per line */
     ("dwBytesPerLine", c_uint32),
-    # /** Available frame rates, zero-terminated (in 100ns units) */
     ("intervals", POINTER(c_uint32)),
 ]
 
@@ -131,29 +126,17 @@ UvcFormatDesc._fields_ = [
     ("parent", c_void_p),
     ("prev", POINTER(UvcFormatDesc)),
     ("next", POINTER(UvcFormatDesc)),
-    # /** Type of image stream, such as JPEG or uncompressed. */
-    (
-        "bDescriptorSubtype",
-        c_uint,
-    ),  # enum uvc_vs_desc_subtype bDescriptorSubtype;
-    # /** Identifier of this format within the VS interface's format list */
+    ("bDescriptorSubtype", c_uint),
     ("bFormatIndex", c_uint8),
     ("bNumFrameDescriptors", c_uint8),
-    # /** Format specifier */
-    (
-        "guidFormat",
-        c_char * 16,
-    ),  # union { uint8_t guidFormat[16]; uint8_t fourccFormat[4]; }
-    # /** Format-specific data */
+    ("guidFormat", c_char * 16),
     ("bBitsPerPixel", c_uint8),
-    # /** Default {uvc_frame_desc} to choose given this format */
     ("bDefaultFrameIndex", c_uint8),
     ("bAspectRatioX", c_uint8),
     ("bAspectRatioY", c_uint8),
     ("bmInterlaceFlags", c_uint8),
     ("bCopyProtect", c_uint8),
     ("bVariableSize", c_uint8),
-    # /** Available frame specifications for this format */
     ("frame_descs", POINTER(UvcFrameDesc)),
 ]
 
@@ -163,31 +146,16 @@ class TimeVal(Structure):
 
 
 class UvcFrame(Structure):
-    _fields_ = [  # /** Image data for this frame */
+    _fields_ = [
         ("data", POINTER(c_uint8)),
-        # /** Size of image data buffer */
         ("data_bytes", c_size_t),
-        # /** Width of image in pixels */
         ("width", c_uint32),
-        # /** Height of image in pixels */
         ("height", c_uint32),
-        # /** Pixel data format */
-        ("frame_format", c_uint),  # enum uvc_frame_format frame_format
-        # /** Number of bytes per horizontal line (undefined for compressed format) */
+        ("frame_format", c_uint),
         ("step", c_size_t),
-        # /** Frame number (may skip, but is strictly monotonically increasing) */
         ("sequence", c_uint32),
-        # /** Estimate of system time when the device started capturing the image */
         ("capture_time", TimeVal),
-        # /** Handle on the device that produced the image.
-        #  * @warning You must not call any uvc_* functions during a callback. */
         ("source", POINTER(UvcDevice)),
-        # /** Is the data buffer owned by the library?
-        #  * If 1, the data buffer can be arbitrarily reallocated by frame conversion
-        #  * functions.
-        #  * If 0, the data buffer will not be reallocated or freed by the library.
-        #  * Set this field to zero if you are supplying the buffer.
-        #  */
         ("library_owns_data", c_uint8),
     ]
 
@@ -210,303 +178,41 @@ class UvcDeviceHandle(Structure):
     ]
 
 
-class LepOemSwVersion(Structure):
+class UvcDeviceDescriptor(Structure):
     _fields_ = [
-        ("gpp_major", c_ubyte),
-        ("gpp_minor", c_ubyte),
-        ("gpp_build", c_ubyte),
-        ("dsp_major", c_ubyte),
-        ("dsp_minor", c_ubyte),
-        ("dsp_build", c_ubyte),
-        ("reserved", c_ushort),
+        ("idVendor", c_uint16),
+        ("idProduct", c_uint16),
+        ("bcdUVC", c_uint16),
+        ("serialNumber", c_char_p),
+        ("manufacturer", c_char_p),
+        ("product", c_char_p),
     ]
 
 
+# ---------------------------------------------------------------------------- Lepton structs
+
+
 class LepSysShutterMode(Structure):
+    """LEP_SYS_FFC_SHUTTER_MODE_OBJ_T (32 bytes)."""
+
     _fields_ = [
         ("shutterMode", c_uint32),
         ("tempLockoutState", c_uint32),
         ("videoFreezeDuringFFC", c_uint32),
         ("ffcDesired", c_uint32),
-        ("elapsedTimeSinceLastFfc", c_uint32),
-        ("desiredFfcPeriod", c_uint32),
+        ("elapsedTimeSinceLastFfc", c_uint32),  # ms
+        ("desiredFfcPeriod", c_uint32),  # ms
         ("explicitCmdToOpen", c_bool),
-        ("desiredFfcTempDelta", c_uint16),
-        ("imminentDelay", c_uint16),
+        ("desiredFfcTempDelta", c_uint16),  # Kelvin x100
+        ("imminentDelay", c_uint16),  # frame counts
     ]
-
-
-# LEP_SYS_FFC_SHUTTER_MODE_E shutterMode;   /* defines current mode */
-# LEP_SYS_SHUTTER_TEMP_LOCKOUT_STATE_E   tempLockoutState;
-# LEP_SYS_ENABLE_E videoFreezeDuringFFC;
-# LEP_SYS_ENABLE_E ffcDesired;              /* status of FFC desired */
-# LEP_UINT32 elapsedTimeSinceLastFfc;       /* in milliseconds x1 */
-# LEP_UINT32 desiredFfcPeriod;              /* in milliseconds x1 */
-# LEP_BOOL   explicitCmdToOpen;             /* true or false */
-# LEP_UINT16 desiredFfcTempDelta;           /* in Kelvin x100  */
-# LEP_UINT16 imminentDelay;                 /* in frame counts x1 */
-#
-# }LEP_SYS_FFC_SHUTTER_MODE_OBJ_T, *LEP_SYS_FFC_SHUTTER_MODE_OBJ_T_PTR;
-
-# Original default shutter mode below is incorrect due to improper ctypes
-# Incorrect Default Shutter Info: (1, 0, 0, 0, 1, 0, 1, 0, 48928)
-#  1	 shutterMode
-#  0	 tempLockoutState
-#  0	 videoFreezeDuringFFC
-#  0	 ffcDesired
-#  1	 elapsedTimeSinceLastFfc
-#  0	 desiredFfcPeriod
-#  True	 explicitCmdToOpen
-#  0	 desiredFfcTempDelta
-#  48928	 imminentDelay
-
-# Correct Default Shutter Info According to IDD: (1, 0, 1, 0, 0, 180000, 0, 150, 52)
-#  1	 shutterMode
-#  0	 tempLockoutState
-#  1	 videoFreezeDuringFFC
-#  0	 ffcDesired
-#  0	 elapsedTimeSinceLastFfc
-#  180000	 desiredFfcPeriod
-#  False	 explicitCmdToOpen
-#  150	 desiredFfcTempDelta
-#  52	 imminentDelay
-
-# Default Shutter Info According to Lepton on Bootup: (1, 0, 1, 0, 0, 180000, 1, 0, 150)
-#  1	 shutterMode
-#  0	 tempLockoutState
-#  1	 videoFreezeDuringFFC
-#  0	 ffcDesired
-#  0	 elapsedTimeSinceLastFfc
-#  180000	 desiredFfcPeriod
-#  True	 explicitCmdToOpen
-#  0	 desiredFfcTempDelta
-#  150	 imminentDelay
-
-explicitCmdToOpenVal = 1
-desiredFfcTempDeltaVal = 0
-imminentDelayVal = 150  # If the camera temperature has changed by more than a specified value (default of 1.5 Celsius degrees) since the last FFC
-
-sysShutterManual = LepSysShutterMode(
-    0,
-    0,
-    1,
-    0,
-    0,
-    180000,
-    explicitCmdToOpenVal,
-    desiredFfcTempDeltaVal,
-    imminentDelayVal,
-)
-sysShutterAuto = LepSysShutterMode(
-    1,
-    0,
-    1,
-    0,
-    0,
-    180000,
-    explicitCmdToOpenVal,
-    desiredFfcTempDeltaVal,
-    imminentDelayVal,
-)
-sysShutterExternal = LepSysShutterMode(
-    2,
-    0,
-    1,
-    0,
-    0,
-    180000,
-    explicitCmdToOpenVal,
-    desiredFfcTempDeltaVal,
-    imminentDelayVal,
-)
-
-
-def call_extension_unit(devh: UvcDeviceHandle, unit, control, data, size) -> Any:
-    """
-    Function to fetch data from System Control (Sys Ctrl) Module in Lepton
-    """
-    return libuvc.uvc_get_ctrl(devh, unit, control, data, size, 0x81)
-
-
-def set_extension_unit(devh: UvcDeviceHandle, unit, control, data, size) -> Any:
-    """
-    Function to fetch data from System Control (Sys Ctrl) Module in Lepton
-    """
-    return libuvc.uvc_set_ctrl(devh, unit, control, data, size, 0x81)
-
-
-PT_USB_VID = 0x1E4E
-PT_USB_PID = 0x0100
-
-AGC_UNIT_ID = 3
-OEM_UNIT_ID = 4
-RAD_UNIT_ID = 5
-SYS_UNIT_ID = 6
-VID_UNIT_ID = 7
-
-UVC_FRAME_FORMAT_UYVY = 4
-UVC_FRAME_FORMAT_I420 = 5
-UVC_FRAME_FORMAT_RGB = 7
-UVC_FRAME_FORMAT_BGR = 8
-UVC_FRAME_FORMAT_Y16 = 13
-
-VS_FMT_GUID_GREY = create_string_buffer(b"Y8  \x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16)
-
-VS_FMT_GUID_Y16 = create_string_buffer(b"Y16 \x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16)
-
-VS_FMT_GUID_YUYV = create_string_buffer(b"UYVY\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16)
-
-VS_FMT_GUID_NV12 = create_string_buffer(b"NV12\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16)
-
-VS_FMT_GUID_YU12 = create_string_buffer(b"I420\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16)
-
-VS_FMT_GUID_BGR3 = create_string_buffer(
-    b"\x7d\xeb\x36\xe4\x4f\x52\xce\x11\x9f\x53\x00\x20\xaf\x0b\xa7\x70", 16
-)
-
-VS_FMT_GUID_RGB565 = create_string_buffer(
-    b"RGBP\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 16
-)
-
-libuvc.uvc_get_format_descs.restype = POINTER(UvcFormatDesc)
-
-
-def print_device_info(devh: UvcDeviceHandle) -> None:
-    """
-    Function to print FLIR information: the version, the serial number and the part number
-    """
-    vers = LepOemSwVersion()
-    call_extension_unit(devh, OEM_UNIT_ID, 9, byref(vers), 8)
-    print(
-        f"Version gpp: {vers.gpp_major}.{vers.gpp_minor}.{vers.gpp_build} dsp: {vers.dsp_major}.{vers.dsp_minor}.{vers.dsp_build}"
-    )
-
-    flir_pn = create_string_buffer(32)
-    call_extension_unit(devh, OEM_UNIT_ID, 8, flir_pn, 32)
-    print(f"FLIR part #: {flir_pn.raw}")
-
-    flir_sn = create_string_buffer(8)
-    call_extension_unit(devh, SYS_UNIT_ID, 3, flir_sn, 8)
-    print(f"FLIR serial #: {flir_sn.raw!r}")
-
-
-def uvc_iter_formats(devh: UvcDeviceHandle) -> Any:
-    p_format_desc = libuvc.uvc_get_format_descs(devh)
-    while p_format_desc:
-        yield p_format_desc.contents
-        p_format_desc = p_format_desc.contents.next
-
-
-def uvc_iter_frames_for_format(devh: UvcDeviceHandle, format_desc) -> Any:
-    p_frame_desc = format_desc.frame_descs
-    while p_frame_desc:
-        yield p_frame_desc.contents
-        p_frame_desc = p_frame_desc.contents.next
-
-
-def print_device_formats(devh: UvcDeviceHandle) -> None:
-    for format_desc in uvc_iter_formats(devh):
-        print(f"format: {format_desc.guidFormat[0:4]}")
-        for frame_desc in uvc_iter_frames_for_format(devh, format_desc):
-            print(
-                f"  frame {frame_desc.wWidth}x{frame_desc.wHeight} @ {int(1e7 / frame_desc.dwDefaultFrameInterval)}fps"
-            )
-
-
-def uvc_get_frame_formats_by_guid(devh: UvcDeviceHandle, vs_fmt_guid) -> list[Any]:
-    for format_desc in uvc_iter_formats(devh):
-        if vs_fmt_guid[0:4] == format_desc.guidFormat[0:4]:
-            return list(uvc_iter_frames_for_format(devh, format_desc))
-    return []
-
-
-shutter = LepSysShutterMode()
-
-
-def print_shutter_info(devh: UvcDeviceHandle) -> None:
-    getSDK = 0x3C
-    controlID = (getSDK >> 2) + 1
-    call_extension_unit(devh, SYS_UNIT_ID, controlID, byref(shutter), 32)
-    print(
-        f"Shutter Info:\n {shutter.shutterMode}\t shutterMode\n {shutter.tempLockoutState}\t tempLockoutState\n {shutter.videoFreezeDuringFFC}\t videoFreezeDuringFFC\n\
- {shutter.ffcDesired}\t ffcDesired\n {shutter.elapsedTimeSinceLastFfc}\t elapsedTimeSinceLastFfc\n {shutter.desiredFfcPeriod}\t desiredFfcPeriod\n\
- {shutter.explicitCmdToOpen}\t explicitCmdToOpen\n {shutter.desiredFfcTempDelta}\t desiredFfcTempDelta\n {shutter.imminentDelay}\t imminentDelay\n"
-    )
-
-
-def perform_manual_ffc(devh: UvcDeviceHandle) -> None:
-    sizeData = 1
-    shutter_mode = create_string_buffer(sizeData)
-    # 0x200 Module ID VID
-    # 0x3C get
-    # 0x3D set
-    getSDK = 0x3D
-    runFFC = 0x42
-    controlID = (runFFC >> 2) + 1  # formula from Kurt Kiefer
-    print("controlID: " + str(controlID))
-    set_extension_unit(
-        devh, SYS_UNIT_ID, controlID, shutter_mode, sizeData
-    )  # set_extension_unit(devh, unit, control, data, size)
-
-
-class Gain(IntEnum):
-    HIGH = 0
-    LOW = 1
-    AUTO = 2
-
-    def set_gain(self, devh: UvcDeviceHandle) -> None:
-        size_data = 4
-        gain_mode = (c_uint16)(self.value)
-        set_gain_sdk = 0x49
-        control_id = (set_gain_sdk >> 2) + 1  # formula from Kurt Kiefer
-        LOGGER.debug("controlID: " + str(control_id))
-
-        set_extension_unit(
-            devh, SYS_UNIT_ID, control_id, byref(gain_mode), size_data
-        )  # set_extension_unit(devh, unit, control, data, size)
-        perform_manual_ffc(devh)
-
-
-class FFC:
-    def set_manual_ffc(self, devh: UvcDeviceHandle) -> None:
-        """
-        Not recommended to call this
-        """
-        sizeData = 32
-        # shutter_mode = (c_uint16)(0)
-        getSDK = 0x3D
-        controlID = (getSDK >> 2) + 1  # formula from Kurt Kiefer
-        print("controlID: " + str(controlID))
-        set_extension_unit(
-            devh, SYS_UNIT_ID, controlID, byref(sysShutterManual), sizeData
-        )  # set_extension_unit(devh, unit, control, data, size)
-        # print('MANUAL')
-        # print((c_uint16)(0))
-
-    def set_auto_ffc(self, devh: UvcDeviceHandle) -> None:
-        sizeData = 32
-        # shutter_mode = (c_uint16)(1)
-        getSDK = 0x3D
-        controlID = (getSDK >> 2) + 1  # formula from Kurt Kiefer
-        print("controlID: " + str(controlID))
-        set_extension_unit(devh, SYS_UNIT_ID, controlID, byref(sysShutterAuto), sizeData)
-        print("AUTO")
-        # print((c_uint16)(1))
-
-    def set_external_ffc(self, devh: UvcDeviceHandle) -> None:
-        sizeData = 32
-        # shutter_mode = (c_uint16)(2) #2 = external
-        getSDK = 0x3D
-        controlID = (getSDK >> 2) + 1  # formula from Kurt Kiefer
-        print("controlID: " + str(controlID))
-        set_extension_unit(devh, SYS_UNIT_ID, controlID, byref(sysShutterExternal), sizeData)
 
 
 class RadFluxLinearParams(Structure):
     """Lepton RAD Flux Linear Parameters (eight 16-bit words)."""
 
     _fields_ = [
-        ("sceneEmissivity", c_uint16),
+        ("sceneEmissivity", c_uint16),  # 8192 == 1.0
         ("TBkgK", c_uint16),
         ("tauWindow", c_uint16),
         ("TWindowK", c_uint16),
@@ -515,3 +221,151 @@ class RadFluxLinearParams(Structure):
         ("reflWindow", c_uint16),
         ("TReflK", c_uint16),
     ]
+
+
+# ---------------------------------------------------------------------------- constants
+
+PT_USB_VID = 0x1E4E
+PT_USB_PID = 0x0100
+
+OEM_UNIT_ID = 4
+RAD_UNIT_ID = 5
+SYS_UNIT_ID = 6
+
+UVC_FRAME_FORMAT_Y16 = 13
+
+# Only the first four bytes (the FourCC) are compared, see uvc_get_frame_formats_by_guid
+VS_FMT_GUID_Y16 = b"Y16 \x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+# Lepton SDK command id -> UVC extension control id, formula from Kurt Kiefer
+SYS_SHUTTER_MODE_SET_CTRL = (0x3D >> 2) + 1
+SYS_GAIN_MODE_SET_CTRL = (0x49 >> 2) + 1
+SYS_RUN_FFC_CTRL = (0x42 >> 2) + 1
+
+libuvc = _load_libuvc()
+
+
+# ---------------------------------------------------------------------------- helpers
+
+
+def check_result(result: int, what: str) -> None:
+    """Raise if a libuvc call returned a negative error code."""
+    if result < 0:
+        raise RuntimeError(f"{what} failed: {result}")
+
+
+def call_extension_unit(devh: Any, unit: int, control: int, data: Any, size: int) -> int:
+    """Read (GET_CUR) a control from a Lepton extension unit."""
+    return libuvc.uvc_get_ctrl(devh, unit, control, data, size, 0x81)
+
+
+def set_extension_unit(devh: Any, unit: int, control: int, data: Any, size: int) -> int:
+    """Write (SET_CUR) a control to a Lepton extension unit."""
+    return libuvc.uvc_set_ctrl(devh, unit, control, data, size, 0x81)
+
+
+def uvc_list_devices(
+    ctx: Any, vid: int = PT_USB_VID, pid: int = PT_USB_PID
+) -> list[tuple[Any, dict[str, str | int]]]:
+    """List the UVC devices matching vid/pid as (device pointer, info) pairs.
+
+    Each returned device holds its own reference: the caller must pass every pointer it does
+    not keep to libuvc.uvc_unref_device (and the one it keeps when it is done with it).
+    """
+    dev_list = POINTER(POINTER(UvcDevice))()
+    check_result(libuvc.uvc_get_device_list(ctx, byref(dev_list)), "uvc_get_device_list")
+
+    found: list[tuple[Any, dict[str, str | int]]] = []
+    try:
+        i = 0
+        while dev_list[i]:
+            dev = dev_list[i]
+            i += 1
+
+            desc = POINTER(UvcDeviceDescriptor)()
+            if libuvc.uvc_get_device_descriptor(dev, byref(desc)) < 0:
+                continue
+
+            try:
+                d = desc.contents
+                if d.idVendor != vid or d.idProduct != pid:
+                    continue
+
+                info: dict[str, str | int] = {
+                    "index": len(found),
+                    "name": (d.product or b"").decode(errors="ignore"),
+                    "serial": (d.serialNumber or b"").decode(errors="ignore"),
+                }
+            finally:
+                libuvc.uvc_free_device_descriptor(desc)
+
+            libuvc.uvc_ref_device(dev)
+            # copy the pointer value: `dev` itself points into the list freed below
+            found.append((cast(dev, POINTER(UvcDevice)), info))
+    finally:
+        libuvc.uvc_free_device_list(dev_list, 1)
+
+    return found
+
+
+def uvc_iter_formats(devh: Any) -> Any:
+    p_format_desc = libuvc.uvc_get_format_descs(devh)
+    while p_format_desc:
+        yield p_format_desc.contents
+        p_format_desc = p_format_desc.contents.next
+
+
+def uvc_iter_frames_for_format(format_desc: UvcFormatDesc) -> Any:
+    p_frame_desc = format_desc.frame_descs
+    while p_frame_desc:
+        yield p_frame_desc.contents
+        p_frame_desc = p_frame_desc.contents.next
+
+
+def uvc_get_frame_formats_by_guid(devh: Any, vs_fmt_guid: bytes) -> list[UvcFrameDesc]:
+    for format_desc in uvc_iter_formats(devh):
+        if vs_fmt_guid[0:4] == format_desc.guidFormat[0:4]:
+            return list(uvc_iter_frames_for_format(format_desc))
+    return []
+
+
+def perform_manual_ffc(devh: Any) -> None:
+    data = c_uint8(0)
+    result = set_extension_unit(devh, SYS_UNIT_ID, SYS_RUN_FFC_CTRL, byref(data), sizeof(data))
+    check_result(result, "Run FFC")
+
+
+class Gain(IntEnum):
+    HIGH = 0
+    LOW = 1
+    AUTO = 2
+
+    def set_gain(self, devh: Any) -> None:
+        """Set the gain mode, then run an FFC as recommended after a gain change."""
+        mode = c_uint32(self.value)  # LEP_SYS_GAIN_MODE_E is 32 bit
+        result = set_extension_unit(devh, SYS_UNIT_ID, SYS_GAIN_MODE_SET_CTRL, byref(mode), 4)
+        check_result(result, f"Set gain {self.name}")
+        perform_manual_ffc(devh)
+
+
+class FFCMode(IntEnum):
+    MANUAL = 0
+    AUTO = 1
+    EXTERNAL = 2
+
+    def set_mode(self, devh: Any) -> None:
+        shutter = LepSysShutterMode(
+            shutterMode=self.value,
+            tempLockoutState=0,
+            videoFreezeDuringFFC=1,
+            ffcDesired=0,
+            elapsedTimeSinceLastFfc=0,
+            desiredFfcPeriod=180000,
+            explicitCmdToOpen=True,
+            desiredFfcTempDelta=0,
+            imminentDelay=150,
+        )
+        result = set_extension_unit(
+            devh, SYS_UNIT_ID, SYS_SHUTTER_MODE_SET_CTRL, byref(shutter), sizeof(shutter)
+        )
+        check_result(result, f"Set FFC mode {self.name}")
