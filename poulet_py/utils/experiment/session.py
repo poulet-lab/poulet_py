@@ -14,7 +14,7 @@ try:
     from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
     from poulet_py import LOGGER, BaseSink, BaseSource, EventBus, precise_sleep, repeat
-    from poulet_py.utils.stimulator import BaseMonitor, Block, MonitorCommands, Trial
+    from poulet_py.utils.experiment import BaseMonitor, Block, MonitorCommands, Trial
 
 except ImportError as e:
     raise ImportError("""
@@ -48,6 +48,7 @@ class Session(BaseModel):
     block_order: Literal["random", "sequential"] = Field(
         default="sequential", description="Order of blocks"
     )
+    max_concecutive: int | None = Field(default=None, description="Max concecutive same trials")
     isi: int | Sequence[int] = Field(default=0, description="Inter-stimulus interval")
 
     sources: Sequence[BaseSource] = Field(..., description="Sources for the stimulator")
@@ -308,7 +309,15 @@ class Session(BaseModel):
         blocks = repeat(self.blocks, self.block_repetitions, mode=self.block_order)
 
         return [
-            (block, repeat(block.trials, block.trial_repetitions, mode=block.trial_order))
+            (
+                block,
+                repeat(
+                    block.trials,
+                    block.trial_repetitions,
+                    mode=block.trial_order,
+                    max_consecutive=self.max_concecutive or block.max_concecutive,
+                ),
+            )
             for block in blocks
         ]
 
