@@ -25,7 +25,7 @@ classifiers = [
 
 dependencies = [
   "lazy_loader<=0.6",
-  "pydantic<=2.14.3",
+  "pydantic<=2.14.4",
   "pydantic-settings<=2.16.0",
   "python-dotenv<=1.2.4",
   "rich<=15.0.0",
@@ -72,10 +72,10 @@ seq = [
 camera = [
   "cv2_enumerate_cameras<=1.4.0",
   "pypylon<=26.10",
-  "opencv-python<=5.0.0.93",
+  "opencv-python<=5.1.0.95",
   "numpy<=2.5.4",
   "pythonnet<=3.1.0; platform_system == 'Windows'",
-  "pyGigEVision<=0.2.3",
+  "pyGigEVision<=0.3.0",
 ]
 daq = ["poulet_py[nidaq]"]
 nidaq = ["nidaqmx<=1.7.0"]
