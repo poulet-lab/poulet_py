@@ -16,13 +16,13 @@ Missing 'sources' module. Install options:
 class CounterSource(BaseSource):
     _counter: int = PrivateAttr(default=0)
 
-    def _set_buffer_dtype(self):
-        self._source_buffer_dtype = [("timestamp", "uint64"), ("counter", "uint64")]
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+        return [("counter", "uint64")]
 
-    def _open(self):
+    def _open(self) -> None:
         self._counter = 0
 
-    def _close(self):
+    def _close(self) -> None:
         pass
 
     def _fire(self) -> bool:

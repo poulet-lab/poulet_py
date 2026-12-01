@@ -4,10 +4,10 @@ try:
     from enum import Enum
     from threading import Barrier, Event, Lock, Thread
     from time import sleep
-    from typing import Literal
+    from types import TracebackType
+    from typing import Literal, Self
 
-    from numpy import concatenate, dtype, ndarray, zeros
-    from numpy.typing import DTypeLike
+    from numpy import concatenate, ndarray, zeros
     from pydantic import BaseModel, Field, PrivateAttr
 
     from poulet_py import LOGGER, BaseStimulus, EventBus, SinkEvent
@@ -32,12 +32,30 @@ class BaseSource(BaseModel, ABC):
         default="all", description="List of stimuli to fire on, or 'all' for all stimuli"
     )
     buffer_size: int = Field(default=100, description="Size of the circular buffer", ge=1)
-    convertion_callback: Callable[[ndarray | tuple | dict], ndarray | tuple | dict] | None = Field(
-        default=None, description="Optional callback to convert the data before publishing"
-    )
-    data_integrity_callback: Callable[[ndarray | tuple | dict], bool] | None = Field(
-        default=None, description="Optional callback to check the health of the data"
-    )
+    convertion_callback: (
+        Callable[
+            [
+                ndarray
+                | tuple[str | int | float | bool | bytes, ...]
+                | dict[str, str | int | float | bool]
+            ],
+            ndarray
+            | tuple[str | int | float | bool | bytes, ...]
+            | dict[str, str | int | float | bool],
+        ]
+        | None
+    ) = Field(default=None, description="Optional callback to convert the data before publishing")
+    data_integrity_callback: (
+        Callable[
+            [
+                ndarray
+                | tuple[str | int | float | bool | bytes, ...]
+                | dict[str, str | int | float | bool]
+            ],
+            bool,
+        ]
+        | None
+    ) = Field(default=None, description="Optional callback to check the health of the data")
     data_integrity_raise: bool = Field(
         default=False, description="Whether to raise an error if data integrity check fails"
     )
@@ -53,7 +71,6 @@ class BaseSource(BaseModel, ABC):
     _source_buffer: ndarray = PrivateAttr()
     _source_buffer_idx: int = PrivateAttr(default=0)
     _source_buffer_needle: int = PrivateAttr(default=0)
-    _source_buffer_dtype: DTypeLike = PrivateAttr()
     _total_written: int = PrivateAttr(default=0)
     _last_published_written: int = PrivateAttr(default=0)
 
@@ -65,11 +82,11 @@ class BaseSource(BaseModel, ABC):
     _barrier: Barrier | None = PrivateAttr(default=None)
 
     @abstractmethod
-    def _open(self): ...
+    def _open(self) -> None: ...
     @abstractmethod
-    def _close(self): ...
+    def _close(self) -> None: ...
     @abstractmethod
-    def _set_buffer_dtype(self): ...
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]: ...
 
     def _fire(self) -> bool:
         return False
@@ -81,7 +98,7 @@ class BaseSource(BaseModel, ABC):
         return {}
 
     @property
-    def has_crashed(self):
+    def has_crashed(self) -> bool:
         if self._is_open and self._stop_thread.is_set():
             return True
         return False
@@ -91,7 +108,7 @@ class BaseSource(BaseModel, ABC):
         return self._bus
 
     @bus.setter
-    def bus(self, value: EventBus):
+    def bus(self, value: EventBus) -> None:
         if self._is_open:
             raise RuntimeError(f"Cannot change bus while {self.name} is open")
 
@@ -103,7 +120,7 @@ class BaseSource(BaseModel, ABC):
         return self._barrier
 
     @barrier.setter
-    def barrier(self, value: Barrier | None):
+    def barrier(self, value: Barrier | None) -> None:
         self._barrier = value
 
     def open(self) -> None:
@@ -162,7 +179,7 @@ class BaseSource(BaseModel, ABC):
         if not self._is_open:
             raise RuntimeError(f"{type(self).__name__} needs to be opened first")
 
-    def _ensure_buffer_size(self, n: int):
+    def _ensure_buffer_size(self, n: int) -> None:
         with self._lock:
             if n > self.buffer_size:
                 new_size = int(n * 1.5)
@@ -170,9 +187,8 @@ class BaseSource(BaseModel, ABC):
                     f"{type(self).__name__} Incoming batch size ({n}) exceeds buffer_size ({self.buffer_size}). "
                     f"Automatically expanding circular buffer to {new_size} to prevent data loss."
                 )
-
-                dt = dtype(self._source_buffer_dtype)
-                new_buffer = zeros(new_size, dtype=dt)
+                spec = self._get_sample_spec()
+                new_buffer = zeros(new_size, [("timestamp", "uint64"), *spec])
 
                 current = self._source_buffer_idx
                 needle = self._source_buffer_needle
@@ -196,24 +212,25 @@ class BaseSource(BaseModel, ABC):
                 self._source_buffer_idx = unread_count
 
     def _set_source_buffer(self) -> None:
-        self._set_buffer_dtype()
-        dt = dtype(self._source_buffer_dtype)
+        spec = self._get_sample_spec()
 
-        if not dt.names or "timestamp" not in dt.names:
-            raise ValueError("Buffer dtype must include a 'timestamp' field of type uint64")
-
-        self._source_buffer = zeros(self.buffer_size, dtype=dt)
-        self._source_buffer_idx = 0
-        self._source_buffer_needle = 0
+        self._buffer = zeros(self.buffer_size, dtype=[("timestamp", "uint64"), *spec])
+        self._buffer_idx = 0
+        self._buffer_needle = 0
 
     def _del_source_buffer(self) -> None:
-        if hasattr(self, "_source_buffer"):
-            del self._source_buffer
+        buffer = getattr(self, "_buffer", None)
+        if buffer is None:
+            return
 
+        del self._buffer
         self._source_buffer_idx = 0
         self._source_buffer_needle = 0
 
-    def _write_sample(self, sample: tuple | dict) -> None:
+    def _write_sample(
+        self,
+        sample: tuple[str | int | float | bool | bytes, ...] | dict[str, str | int | float | bool],
+    ) -> None:
         if self.convertion_callback is not None:
             s = self.convertion_callback(sample)
             if isinstance(s, ndarray):
@@ -279,7 +296,7 @@ class BaseSource(BaseModel, ABC):
             return
         self._stimuli = tuple(st for st in self._stimuli if isinstance(st, self.fire_on))
 
-    def _calculate_stimulus_duration(self):
+    def _calculate_stimulus_duration(self) -> None:
         pre_delay = 0
         duration = 0
         post_delay = 0
@@ -333,7 +350,7 @@ class BaseSource(BaseModel, ABC):
 
             return chunk.copy()
 
-    def _fire_loop(self):
+    def _fire_loop(self) -> None:
         while not self._stop_thread.is_set():
             try:
                 self._start_fire.wait()
@@ -356,7 +373,7 @@ class BaseSource(BaseModel, ABC):
                 LOGGER.exception(e)
                 self._stop_thread.set()
 
-    def _publish_loop(self):
+    def _publish_loop(self) -> None:
         while not self._stop_thread.is_set():
             try:
                 self._acquire()
@@ -366,9 +383,14 @@ class BaseSource(BaseModel, ABC):
                 LOGGER.exception(e)
                 self._stop_thread.set()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         self.open()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         self.close()

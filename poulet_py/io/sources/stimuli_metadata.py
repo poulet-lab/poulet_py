@@ -20,24 +20,21 @@ class StimuliMetadataSource(BaseSource):
         "Longer strings will be truncated.",
     )
 
-    def _set_buffer_dtype(self):
-        self._source_buffer_dtype = [
-            ("timestamp", "uint64"),
-            ("metadata", f"S{self.max_string_length}"),
-        ]
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+        return [("metadata", f"S{self.max_string_length}")]
 
-    def _open(self):
+    def _open(self) -> None:
         pass
 
-    def _close(self):
+    def _close(self) -> None:
         pass
 
     def _fire(self) -> bool:
+        timestamp = monotonic_ns()
         meta = [
             {type(st).__name__: st.model_dump(exclude_unset=True, exclude_none=True)}
             for st in self._stimuli
         ]
-        timestamp = monotonic_ns()
 
         json_data = dumps(meta)
 

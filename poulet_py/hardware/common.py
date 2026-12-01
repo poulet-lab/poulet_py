@@ -9,6 +9,7 @@ try:
     from pydantic import BaseModel, Field, PrivateAttr
 
     from poulet_py import LOGGER, AcquisitionType
+    from poulet_py.stimulus.common import BaseStimulus
 except ImportError as e:
     raise ImportError("""
 Missing 'hardware' module. Install options:
@@ -51,6 +52,14 @@ class BaseHardware(BaseModel, ABC):
 
     @abstractmethod
     def _acquire_sample(self) -> tuple[int, ndarray] | None: ...
+
+    def stimulate(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
+        "optional if hardware can stimulate"
+        pass
+
+    def stimulate_wait(self, timeout: float | None = None) -> bool:
+        "optional stimulate wait mechanism"
+        return False
 
     @property
     def is_open(self) -> bool:

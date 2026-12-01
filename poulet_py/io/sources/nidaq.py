@@ -7,12 +7,10 @@ try:
         BaseSource,
         NIAnalogBaseStimulus,
         NIAnalogCompositeStimulus,
-        NIAnalogInputTask,
-        NIDaQ,
         NIDigitalBaseStimulus,
         NIDigitalCompositeStimulus,
-        NIDigitalInputTask,
     )
+    from poulet_py.hardware import NIAnalogInputTask, NIDaQ, NIDigitalInputTask
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:
@@ -25,29 +23,31 @@ Missing 'sources' module. Install options:
 class NIDaQSource(BaseSource, NIDaQ):
     _temp_buffer: ndarray = PrivateAttr()
 
-    def _set_buffer_dtype(self):
-        dtype = [("timestamp", "uint64")]
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+        spec = []
 
         for task in self._read_tasks:
             if isinstance(task, NIAnalogInputTask):
                 for ch in task.channels:
-                    dtype.append((f"{task.name}_{ch.name}", "float64"))
+                    spec.append((f"{task.name}_{ch.name}", "float64"))
 
             elif isinstance(task, NIDigitalInputTask):
                 for ch in task.channels:
-                    dtype.append((f"{task.name}_{ch.name}", "uint32"))
+                    spec.append((f"{task.name}_{ch.name}", "uint32"))
 
-        self._source_buffer_dtype = dtype
+        return spec
 
-    def _open(self):
-        self._set_buffer_dtype()
+    def _open(self) -> None:
         NIDaQ.open(self)
-        self._temp_buffer = zeros(self._clock_task.samps_per_chan, dtype=self._source_buffer_dtype)
+        spec = self._get_sample_spec()
+        self._temp_buffer = zeros(
+            self._clock_task.samps_per_chan, dtype=[("timestamp", "uint64"), *spec]
+        )
 
         if self.acquisition_type == AcquisitionType.CONTINUOUS:
             self.start()
 
-    def _close(self):
+    def _close(self) -> None:
         if self.acquisition_type == AcquisitionType.CONTINUOUS:
             self.stop()
 
@@ -77,7 +77,7 @@ class NIDaQSource(BaseSource, NIDaQ):
         if self.acquisition_type == AcquisitionType.CONTINUOUS:
             self._rw_data()
 
-    def _rw_data(self):
+    def _rw_data(self) -> None:
         data = self.read(-1, -1)
 
         if data:
