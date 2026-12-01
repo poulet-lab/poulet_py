@@ -1,19 +1,12 @@
-"""
-QST TCS (Temperature Control System) module for controlling Peltier-based thermal stimulation devices.
-
-This module provides classes for communicating with and controlling TCS devices
-via serial interface, including temperature monitoring, stimulus presentation,
-and calibration functionality.
-"""
-
 try:
-    from collections import deque
-    from re import Match, Pattern, compile
+    from re import Match, Pattern
+    from re import compile as regex_compile
     from threading import Event, Thread
     from time import monotonic_ns
+    from typing import Any
 
-    from numpy import array, ndarray, zeros
-    from pydantic import BaseModel, Field, PrivateAttr
+    from numpy import array, ndarray
+    from pydantic import Field, PrivateAttr
     from serial import Serial
 
     from poulet_py import LOGGER, TCSCommand, TCSStimulus, precise_sleep
@@ -27,112 +20,8 @@ Missing 'qst' module. Install options:
 """) from e
 
 
-class TCSSerialSearchRequest(BaseModel):
-    """
-    Request object for searching patterns in serial data stream.
-
-    This class encapsulates a request to search for a specific regex pattern
-    in incoming serial data, providing synchronization primitives for
-    asynchronous pattern matching.
-
-    Parameters
-    ----------
-    pattern : Pattern[bytes] | None, default=None
-        Regex pattern to search for in incoming serial data
-
-    Attributes
-    ----------
-    _result : tuple[int, Match[bytes] | None] | None
-        Private attribute storing the search result (timestamp, match)
-    _event : Event
-        Private attribute for thread synchronization
-    """
-
-    pattern: Pattern[bytes] | None = Field(
-        default=None, description="Regex pattern to search for in incoming serial data"
-    )
-    _result: tuple[int, Match[bytes] | None] | None = PrivateAttr(default=None)
-    _event: Event = PrivateAttr(default_factory=Event)
-
-    @property
-    def event(self) -> Event:
-        """Get the synchronization event."""
-        return self._event
-
-    @event.setter
-    def event(self, value: Event) -> None:
-        """Set the synchronization event."""
-        self._event = value
-
-    @property
-    def result(self) -> tuple[int, Match[bytes] | None] | None:
-        """Get the search result (timestamp, match) or None if not found."""
-        return self._result
-
-    @result.setter
-    def result(self, value: tuple[int, Match[bytes] | None] | None) -> None:
-        """Set the search result."""
-        self._result = value
-
-
 class TCS(BaseHardware):
-    r"""
-    Temperature Control System (TCS) main interface class.
-
-    This class provides comprehensive control over TCS devices including
-    temperature monitoring, stimulus presentation, calibration, and
-    data acquisition.
-
-    Parameters
-    ----------
-    port : str
-        Serial port to which the TCS device is connected.
-        Must match pattern: ^(COM\d+|(/dev/)tty(USB\d+|\.usb[a-zA-Z0-9]+))$
-    buffer_size : int, default=1000
-        Size of the internal sampling queue. Must be >= 1.
-    maximum_temperature : float, default=40.0
-        Maximum allowed temperature in °C.
-    beep : bool, default=False
-        Whether to enable audible beeps during stimulus presentation.
-    trigger_out_channel : int, default=255
-        Output channel for trigger signals (0-255).
-    read_timeout : float, default=2.0
-        Timeout for read operations in seconds.
-    response_timeout : float, default=2.0
-        Timeout for device responses in seconds.
-
-    Attributes
-    ----------
-    _serial : Serial
-        PySerial object for serial communication.
-    _is_open : bool
-        Flag indicating if the serial connection is open.
-    _buffer_idx : int
-        Current index in the circular buffer.
-    _buffer : ndarray
-        Circular buffer for temperature samples.
-    _acquisition_thread : Thread
-        Background thread for continuous data acquisition.
-    _stop_acquisition_thread : Event
-        Event to signal acquisition thread termination.
-    _acquisition_cond : Condition
-        Condition variable for coordinating buffer access.
-    _stimulus_running : bool
-        Flag indicating if a stimulus is currently running.
-    _temperature_line_pattern : Pattern[bytes]
-        Regex pattern for parsing temperature data lines.
-    _serial_search_queue : deque[TCSSerialSearchRequest]
-        Queue of pending pattern search requests.
-
-    Examples
-    --------
-    >>> with TCS(port="COM3", maximum_temperature=42.0) as device:
-    ...     info = device.info()
-    ...     battery = device.battery_info()
-    ...     calibration_offset = device.calibration()
-    ...     device.trigger(stimulus)
-    ...     samples = device.read_many_sample(data_array, n=100)
-    """
+    _TEMP_RE: Pattern[bytes] = PrivateAttr(default=regex_compile(rb"[+-]?\d+\.\d+"))
 
     port: str = Field(
         ...,
@@ -146,35 +35,26 @@ class TCS(BaseHardware):
         default=False, description="Whether to enable audible beeps during stimulus presentation"
     )
     trigger_out_channel: int = Field(
-        default=255, description="Output channel for trigger signals (0-255)"
+        default=255, ge=1, le=255, description="Output channel for trigger signals (0-255)"
     )
-    read_timeout: float = Field(default=2.0, description="Timeout for read operations in seconds")
-    response_timeout: float = Field(
-        default=2.0, description="Timeout for device responses in seconds"
-    )
+    timeout: float = Field(default=2.0, description="Timeout for read operations in seconds")
 
     _serial: Serial = PrivateAttr(default_factory=Serial)
     _stimulus: TCSStimulus = PrivateAttr()
-    _done_trigger: Event = PrivateAttr(default_factory=Event)
-    _start_trigger: Event = PrivateAttr(default_factory=Event)
-    _stop_trigger_event: Event = PrivateAttr(default_factory=Event)
+    _trigger_done: Event = PrivateAttr(default_factory=Event)
+    _trigger_start: Event = PrivateAttr(default_factory=Event)
+    _trigger_stop: Event = PrivateAttr(default_factory=Event)
     _trigger_thread: Thread = PrivateAttr()
-    _temperature_line_pattern: Pattern[bytes] = PrivateAttr(
-        default=compile(
-            rb"[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?"
-        )
-    )
-    _serial_search_queue: deque[TCSSerialSearchRequest] = PrivateAttr(default_factory=deque)
 
     @property
     def stimulus_running(self) -> bool:
-        return not self._done_trigger.is_set()
+        return not self._trigger_done.is_set()
 
     def _open(self) -> None:
         self._open_serial()
 
-        self._done_trigger.set()
-        self._start_trigger_thread()
+        self._trigger_done.set()
+        self._trigger_start_thread()
 
         self.execute_command(TCSCommand.SET_MAX_TEMPERATURE, int(self.maximum_temperature * 10))
         self.execute_command(TCSCommand.DISPLAY_TEMPERATURES_DURING_STIMULATION)
@@ -200,7 +80,7 @@ class TCS(BaseHardware):
             If info request times out or response format is invalid.
         """
         result = self.execute_command(
-            TCSCommand.READ_INFO, expected_pattern=compile(rb"(Firmware:\s+.*)\n")
+            TCSCommand.READ_INFO, expected_pattern=regex_compile(rb"(Firmware:\s+.*)\n")
         )
 
         if result:
@@ -230,7 +110,7 @@ class TCS(BaseHardware):
         """
         result = self.execute_command(
             TCSCommand.READ_BATTERY,
-            expected_pattern=compile(rb"(?P<voltage>\d+\.\d+)v\s+(?P<percent>\d+)%"),
+            expected_pattern=regex_compile(rb"(?P<voltage>\d+\.\d+)v\s+(?P<percent>\d+)%"),
         )
         if not result:
             raise RuntimeError("No response from device")
@@ -245,45 +125,11 @@ class TCS(BaseHardware):
             "percentage": int(match.group("percent")),
         }
 
-    def write(self, command: bytes) -> int | None:
-        """
-        Write raw bytes to the serial port.
-
-        Parameters
-        ----------
-        command : bytes
-            Bytes to write to the serial port.
-
-        Returns
-        -------
-        int | None
-            Number of bytes written, or None if write fails.
-
-        Raises
-        ------
-        RuntimeError
-            If serial connection is not open.
-
-        Notes
-        -----
-        This method flushes the serial buffer before writing.
-        """
-        self._ensure_open()
-
-        self._serial.flush()
-        LOGGER.debug(f"Sending command: {command}")
-
-        bytes_written = self._serial.write(command)
-        if bytes_written != len(command):
-            LOGGER.warning(f"Partial write: {bytes_written}/{len(command)} bytes")
-
-        return bytes_written
-
     def execute_command(
         self,
         command: TCSCommand,
         *args: int,
-        expected_pattern: Pattern | None = None,
+        expected_pattern: Pattern[Any] | None = None,
         timeout: float | None = None,
     ) -> tuple[int, Match[bytes] | None] | None:
         """
@@ -300,7 +146,7 @@ class TCS(BaseHardware):
             pattern is found or timeout occurs.
         timeout : float | None, default=None
             Timeout in seconds for waiting for expected pattern. If None,
-            uses response_timeout attribute.
+            uses timeout attribute.
 
         Returns
         -------
@@ -315,24 +161,8 @@ class TCS(BaseHardware):
         """
         self._ensure_open()
 
-        request = TCSSerialSearchRequest(pattern=expected_pattern)
-        event = request.event
-
-        if expected_pattern is not None:
-            with self._acquisition_cond:
-                self._serial_search_queue.append(request)
-
-        self.write(command.format(*args))
-
-        if expected_pattern is not None:
-            if not event.wait(timeout=timeout or self.response_timeout):
-                with self._acquisition_cond:
-                    if request in self._serial_search_queue:
-                        self._serial_search_queue.remove(request)
-                LOGGER.warning("Device response timed out")
-                return None
-
-        return request.result
+        self._write(command.format(*args))
+        return self._read(expected_pattern=expected_pattern, timeout=timeout)
 
     def trigger(self, stimulus: TCSStimulus, *, wait: bool = False) -> None:
         """
@@ -363,14 +193,14 @@ class TCS(BaseHardware):
 
         self._stimulus = stimulus
 
-        self._done_trigger.clear()
-        self._start_trigger.set()
+        self._trigger_done.clear()
+        self._trigger_start.set()
 
         if wait:
             self.trigger_wait()
 
     def trigger_wait(self) -> bool:
-        self._done_trigger.wait()
+        self._trigger_done.wait()
         return True
 
     def calibration(self, timeout: float = 30.0) -> float:
@@ -397,7 +227,7 @@ class TCS(BaseHardware):
 
         match = self.execute_command(
             command=TCSCommand.AUTOMATIC_CALIBRATION,
-            expected_pattern=compile(rb"N(\d{3})"),
+            expected_pattern=regex_compile(rb"N(\d{3})"),
             timeout=timeout,
         )
 
@@ -418,22 +248,6 @@ class TCS(BaseHardware):
         self.execute_command(TCSCommand.RESET)
         LOGGER.info("Reset successfully")
 
-    def _validate_stimulus(self, stimulus: TCSStimulus) -> None:
-        if not isinstance(stimulus, TCSStimulus):
-            raise ValueError(f"Stimulus must be a TCSStimulus instance, got {type(stimulus)}")
-
-        if stimulus.target > self.maximum_temperature:
-            raise ValueError(
-                f"Target temperature {stimulus.target} exceeds "
-                f"maximum temperature {self.maximum_temperature}"
-            )
-
-        if stimulus.baseline > self.maximum_temperature:
-            raise ValueError(
-                f"Baseline temperature {stimulus.baseline} exceeds "
-                f"maximum temperature {self.maximum_temperature}"
-            )
-
     def _open_serial(self) -> None:
         try:
             self._serial = Serial(
@@ -442,7 +256,7 @@ class TCS(BaseHardware):
                 bytesize=8,
                 parity="N",
                 stopbits=1,
-                timeout=self.read_timeout,
+                timeout=self.timeout,
             )
         except Exception as e:
             raise RuntimeError("Serial initialization failed") from e
@@ -456,9 +270,78 @@ class TCS(BaseHardware):
     def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
         return [(f"s{i}", "float64") for i in range(5)]
 
+    def _write(self, command: bytes) -> int | None:
+        """
+        Write raw bytes to the serial port.
+
+        Parameters
+        ----------
+        command : bytes
+            Bytes to write to the serial port.
+
+        Returns
+        -------
+        int | None
+            Number of bytes written, or None if write fails.
+
+        Raises
+        ------
+        RuntimeError
+            If serial connection is not open.
+
+        Notes
+        -----
+        This method flushes the serial buffer before writing.
+        """
+        self._serial.reset_input_buffer()
+        self._serial.flush()
+        LOGGER.debug(f"Sending command: {command}")
+
+        bytes_written = self._serial.write(command)
+        if bytes_written != len(command):
+            LOGGER.warning(f"Partial write: {bytes_written}/{len(command)} bytes")
+
+        return bytes_written
+
+    def _read(
+        self, expected_pattern: Pattern[Any] | None = None, timeout: float | None = None
+    ) -> tuple[int, Match[bytes] | None] | None:
+        if expected_pattern is None:
+            return
+
+        if timeout is None:
+            timeout = self.timeout
+
+        deadline = monotonic_ns() + int(timeout * 1e9)
+        while monotonic_ns() < deadline:
+            line = self._serial.read_until(b"\n")
+            timestamp = monotonic_ns()
+
+            if match := expected_pattern.search(line):
+                return (timestamp, match)
+
+        LOGGER.warning("Device response timed out")
+        return
+
+    def _validate_stimulus(self, stimulus: TCSStimulus) -> None:
+        if not isinstance(stimulus, TCSStimulus):
+            raise TypeError(f"Stimulus must be a TCSStimulus instance, got {type(stimulus)}")
+
+        if stimulus.target > self.maximum_temperature:
+            raise ValueError(
+                f"Target temperature {stimulus.target} exceeds "
+                f"maximum temperature {self.maximum_temperature}"
+            )
+
+        if stimulus.baseline > self.maximum_temperature:
+            raise ValueError(
+                f"Baseline temperature {stimulus.baseline} exceeds "
+                f"maximum temperature {self.maximum_temperature}"
+            )
+
     def _trigger(self) -> None:
         for command in self._stimulus.build():
-            self.write(command)
+            self._write(command)
 
         precise_sleep(self._stimulus.pre_delay / 1000.0)
         self.execute_command(TCSCommand.TRIGGER_STIMULATION)
@@ -482,51 +365,44 @@ class TCS(BaseHardware):
             / 1000.0
         )
 
-        self._done_trigger.set()
+        self._trigger_done.set()
 
-    def _start_trigger_thread(self) -> None:
+    def _trigger_start_thread(self) -> None:
         self._trigger_thread = Thread(
             target=self._trigger_thread_func, daemon=True, name="TCS Trigger Thread"
         )
         self._trigger_thread.start()
 
     def _stop_trigger_thread(self) -> None:
-        self._stop_trigger_event.set()
-        self._start_trigger.set()
+        self._trigger_stop.set()
+        self._trigger_start.set()
 
-        if self._trigger_thread.is_alive():
+        if hasattr(self, "_trigger_thread") and self._trigger_thread.is_alive():
             self._trigger_thread.join()
+            del self._trigger_thread
 
-        del self._trigger_thread
-
-        self._stop_trigger_event.clear()
+        self._trigger_stop.clear()
 
     def _trigger_thread_func(self) -> None:
-        while not self._stop_trigger_event.is_set():
-            self._start_trigger.wait()
-            self._start_trigger.clear()
+        while not self._trigger_stop.is_set():
+            self._trigger_start.wait()
+            self._trigger_start.clear()
 
-            if self._stop_trigger_event.is_set():
+            if self._trigger_stop.is_set():
                 break
 
-            self._trigger()
+            try:
+                self._trigger()
+            except Exception as e:
+                LOGGER.exception(e)
+            finally:
+                self._trigger_done.set()
 
     def _acquire_sample(self) -> ndarray | None:
         line = self._serial.read_until(b"\n")
+        values = self._TEMP_RE.findall(line)
 
-        if match := self._temperature_line_pattern.search(line):
-            with self._acquisition_condition:
-                return array(map(float, match.groups()))
+        if len(values) != 5:
+            return None
 
-    def _read_line(self):
-        line = self._serial.read_until(b"\n")
-        timestamp = monotonic_ns()
-
-        if self._serial_search_queue:
-            request = self._serial_search_queue[0]
-
-            if request.pattern is not None:
-                if match := request.pattern.search(line):
-                    request.result = (timestamp, match)
-                    request.event.set()
-                    self._serial_search_queue.popleft()
+        return array([float(v) for v in values])

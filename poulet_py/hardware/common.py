@@ -63,13 +63,17 @@ class BaseHardware(BaseModel, ABC):
         if self._is_open:
             return
 
-        self._open()
-        self._set_buffer()
-
-        if self.acquisition_type == AcquisitionType.CONTINUOUS:
-            self._start_acquisition_thread()
-
         self._is_open = True
+
+        try:
+            self._open()
+            self._set_buffer()
+
+            if self.acquisition_type == AcquisitionType.CONTINUOUS:
+                self._start_acquisition_thread()
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         if not self._is_open:
@@ -89,11 +93,13 @@ class BaseHardware(BaseModel, ABC):
 
         if self.acquisition_type == AcquisitionType.FINITE:
             self._start_capture()
-            ts = monotonic_ns()
+
+            start = monotonic_ns()
             sample = self._acquire_sample()
+            end = monotonic_ns()
 
             if sample is not None:
-                self._sample_to_buffer(sample, ts)
+                self._sample_to_buffer(sample, (end + start) // 2)
 
             self._stop_capture()
 
@@ -107,7 +113,7 @@ class BaseHardware(BaseModel, ABC):
                 return None
 
             idx = (self._buffer_idx - 1) % self.buffer_size
-            sample = self._buffer[idx]
+            sample = self._buffer[idx].copy()
             self._buffer_needle = self._buffer_idx
 
         return sample
@@ -123,11 +129,15 @@ class BaseHardware(BaseModel, ABC):
                 raise ValueError("For finite acquisition, either n or timeout must be specified.")
 
             acquired = 0
-            while (
-                (n < 0 or acquired < n)
-                and (deadline is None or monotonic_ns() < deadline)
-                and self._acquire_sample() is not None
-            ):
+            while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
+                start = monotonic_ns()
+                sample = self._acquire_sample()
+                end = monotonic_ns()
+
+                if sample is None:
+                    continue
+
+                self._sample_to_buffer(sample, (end + start) // 2)
                 acquired += 1
 
             self._stop_capture()
