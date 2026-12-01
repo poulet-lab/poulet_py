@@ -13,6 +13,8 @@ from enum import IntEnum
 
 __platform_system = platform.system()
 if __platform_system == "Windows":
+    from ctypes import windll
+
     __dll = windll.LoadLibrary("dcamapi.dll")
 else:  # Linux
     __dll = cdll.LoadLibrary("/usr/local/lib/libdcamapi.so")
