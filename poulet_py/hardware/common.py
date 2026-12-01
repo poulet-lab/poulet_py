@@ -50,7 +50,7 @@ class BaseHardware(BaseModel, ABC):
     def _stop_capture(self) -> None: ...
 
     @abstractmethod
-    def _acquire_sample(self) -> ndarray | None: ...
+    def _acquire_sample(self) -> tuple[int, ndarray] | None: ...
 
     @property
     def is_open(self) -> bool:
@@ -74,30 +74,34 @@ class BaseHardware(BaseModel, ABC):
             raise RuntimeError(f"{type(self).__name__} Failed to open") from e
 
     def close(self) -> None:
+        if not self._is_open:
+            return
+
         self._is_open = False
 
-        if self.acquisition_type == AcquisitionType.CONTINUOUS:
-            self._stop_acquisition_thread()
-            self._stop_capture()
+        with self._acquisition_condition:
+            self._acquisition_condition.notify_all()
 
-        self._close()
-        self._release_buffer()
+        try:
+            if self.acquisition_type == AcquisitionType.CONTINUOUS:
+                self._stop_capture()
+                self._stop_acquisition_thread()
+        finally:
+            self._close()
+            self._release_buffer()
 
     def read_sample(self, timeout: float | None = None) -> ndarray | None:
         self._ensure_open()
-        sample = None
 
         if self.acquisition_type == AcquisitionType.FINITE:
             self._start_capture()
+            try:
+                item = self._acquire_sample()
+            finally:
+                self._stop_capture()
 
-            start = monotonic_ns()
-            sample = self._acquire_sample()
-            end = monotonic_ns()
-
-            if sample is not None:
-                self._sample_to_buffer(sample, (end + start) // 2)
-
-            self._stop_capture()
+            if item is not None:
+                self._sample_to_buffer(item[1], item[0])
 
         with self._acquisition_condition:
             if self.acquisition_type == AcquisitionType.CONTINUOUS and timeout:
@@ -119,8 +123,6 @@ class BaseHardware(BaseModel, ABC):
         deadline = monotonic_ns() + int(timeout * 1e9) if timeout >= 0 else None
 
         if self.acquisition_type == AcquisitionType.FINITE:
-            self._start_capture()
-
             if n < 0 and timeout < 0:
                 raise ValueError(
                     f"{type(self).__name__} For finite acquisition, "
@@ -128,18 +130,17 @@ class BaseHardware(BaseModel, ABC):
                 )
 
             acquired = 0
-            while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
-                start = monotonic_ns()
-                sample = self._acquire_sample()
-                end = monotonic_ns()
+            self._start_capture()
+            try:
+                while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
+                    item = self._acquire_sample()
+                    if item is None:
+                        break
 
-                if sample is None:
-                    continue
-
-                self._sample_to_buffer(sample, (end + start) // 2)
-                acquired += 1
-
-            self._stop_capture()
+                    self._sample_to_buffer(item[1], item[0])
+                    acquired += 1
+            finally:
+                self._stop_capture()
 
         elif self.acquisition_type == AcquisitionType.CONTINUOUS:
             need = min(n if n > 0 else (1 if timeout >= 0 else 0), self.buffer_size - 1)
@@ -164,6 +165,8 @@ class BaseHardware(BaseModel, ABC):
             if count > size:
                 needle = self._buffer_idx - size
                 count = size
+
+            count: int = min(count, len(data))
 
             start = needle % size
             end = start + count
@@ -194,20 +197,24 @@ class BaseHardware(BaseModel, ABC):
         self._buffer_needle = 0
 
     def _release_buffer(self) -> None:
-        if hasattr(self, "_buffer"):
-            del self._buffer
-        self._buffer_idx = 0
-
-    def _sample_to_buffer(self, sample: ndarray, timestamp: int) -> None:
-        idx = self._buffer_idx % self.buffer_size
-        if self._buffer[idx - 1]["timestamp"] == timestamp:
+        buffer = getattr(self, "_buffer", None)
+        if buffer is None:
             return
 
-        rec = self._buffer[idx]
-        rec["timestamp"] = timestamp
-        rec["data"] = sample
+        del self._buffer
+        self._buffer_idx = 0
+        self._buffer_needle = 0
 
+    def _sample_to_buffer(self, sample: ndarray, timestamp: int) -> None:
         with self._acquisition_condition:
+            idx = self._buffer_idx % self.buffer_size
+            if self._buffer[idx - 1]["timestamp"] == timestamp:
+                return
+
+            rec = self._buffer[idx]
+            rec["timestamp"] = timestamp
+            rec["data"] = sample
+
             self._buffer_idx += 1
             if self._buffer_idx - self._buffer_needle >= self._wake_at:
                 self._acquisition_condition.notify()
@@ -225,36 +232,36 @@ class BaseHardware(BaseModel, ABC):
             raise RuntimeError(f"{type(self).__name__} Acquisition thread failed to start") from e
 
     def _stop_acquisition_thread(self) -> None:
+        thread = getattr(self, "_acquisition_thread", None)
+        if thread is None:
+            return
+
         self._stop_acquisition_event.set()
+        thread.join(timeout=5)
 
-        if hasattr(self, "_acquisition_thread"):
-            self._acquisition_thread.join(timeout=5)
+        if thread.is_alive():
+            LOGGER.warning(f"{type(self).__name__} Streaming thread did not stop gracefully")
 
-            if self._acquisition_thread.is_alive():
-                LOGGER.warning(f"{type(self).__name__} Streaming thread did not stop gracefully")
-
-            del self._acquisition_thread
+        del self._acquisition_thread
 
         self._stop_acquisition_event.clear()
 
     def _acquisition_thread_func(self) -> None:
         try:
             while not self._stop_acquisition_event.is_set():
-                start = monotonic_ns()
-                sample = self._acquire_sample()
-                end = monotonic_ns()
-
-                if sample is None:
+                item = self._acquire_sample()
+                if item is None:
                     continue
 
-                self._sample_to_buffer(sample=sample, timestamp=(end + start) // 2)
+                self._sample_to_buffer(item[1], item[0])
+
         except Exception as e:
             LOGGER.exception(e)
-            self._close()
-            self._release_buffer()
-        finally:
+            self._is_open = False
             with self._acquisition_condition:
                 self._acquisition_condition.notify_all()
+            self._close()
+            self._release_buffer()
 
     def __enter__(self) -> Self:
         self.open()

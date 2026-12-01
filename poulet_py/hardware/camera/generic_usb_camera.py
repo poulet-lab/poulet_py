@@ -1,4 +1,5 @@
 try:
+    from time import monotonic_ns
     from typing import ClassVar, Literal
 
     from cv2 import (
@@ -194,10 +195,12 @@ class GenericUSBCamera(BaseHardware):
     def _stop_capture(self) -> None:
         pass
 
-    def _acquire_sample(self) -> ndarray | None:
+    def _acquire_sample(self) -> tuple[int, ndarray] | None:
+        start = monotonic_ns()
         ret, frame = self._cap.retrieve()
+        end = monotonic_ns()
 
         if not ret:
             return
 
-        return frame
+        return (start + end) // 2, frame

@@ -1,6 +1,6 @@
 try:
     from contextlib import suppress
-    from time import monotonic, sleep
+    from time import monotonic, monotonic_ns, sleep
     from typing import Literal
 
     from numpy import ndarray
@@ -437,8 +437,15 @@ class GenieCamera(BaseHardware):
         self._capturing = False
         self._write(Reg.ACQUISITION_STOP, 1)
 
-    def _acquire_sample(self) -> ndarray | None:
+    def _acquire_sample(self) -> tuple[int, ndarray] | None:
         if self.trigger_source == TriggerSource.SOFTWARE:
             self._write(Reg.SOFTWARE_TRIGGER, 1)
 
-        return self._receiver.get_frame(timeout=self.timeout / 1000)
+        start = monotonic_ns()
+        frame = self._receiver.get_frame(timeout=self.timeout / 1000)
+        end = monotonic_ns()
+
+        if frame is None:
+            return
+
+        return (start + end) // 2, frame

@@ -1,5 +1,6 @@
 try:
     from enum import StrEnum
+    from time import monotonic_ns
     from typing import Any, Literal
 
     from numpy import ndarray
@@ -304,13 +305,15 @@ class BaslerCamera(BaseHardware):
             self._camera.AcquisitionFrameRateEnable.Value = True
             self._camera.AcquisitionFrameRateAbs.Value = self.fps
 
-    def _acquire_sample(self) -> ndarray | None:
+    def _acquire_sample(self) -> tuple[int, ndarray] | None:
         if not self._capture_status():
             return None
 
+        start: int = monotonic_ns()
         result = self._camera.RetrieveResult(
             self.timeout if self.timeout is not None else waitForever, TimeoutHandling_Return
         )
+        end = monotonic_ns()
 
         sample = None
         if result and result.GrabSucceeded():
@@ -318,4 +321,7 @@ class BaslerCamera(BaseHardware):
 
         result.Release()
 
-        return sample
+        if sample is None:
+            return
+
+        return (start + end) // 2, sample

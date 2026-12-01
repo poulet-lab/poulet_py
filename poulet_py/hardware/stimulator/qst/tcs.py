@@ -1,16 +1,18 @@
 try:
+    from collections.abc import Callable
+    from queue import Empty, Full, SimpleQueue
     from re import Match, Pattern
     from re import compile as regex_compile
-    from threading import Event, Thread
+    from threading import Event, Lock, RLock, Thread
     from time import monotonic_ns
-    from typing import Any
 
     from numpy import array, ndarray
-    from pydantic import Field, PrivateAttr
+    from pydantic import BaseModel, Field, PrivateAttr
     from serial import Serial
+    from serial.threaded import Packetizer, ReaderThread
 
-    from poulet_py import LOGGER, TCSCommand, TCSStimulus, precise_sleep
-    from poulet_py.hardware import BaseHardware
+    from poulet_py import LOGGER, TCSStimulus, precise_sleep
+    from poulet_py.hardware import BaseHardware, TCSCommand
 except ImportError as e:
     raise ImportError("""
 Missing 'qst' module. Install options:
@@ -20,8 +22,44 @@ Missing 'qst' module. Install options:
 """) from e
 
 
+class _PendingRequest(BaseModel):
+    pattern: Pattern[bytes] = Field()
+    done: Event = Field(default_factory=Event)
+    timestamp: int = Field(default=0)
+    match: Match[bytes] | None = Field(default=None)
+
+
+class _TCSProtocol(Packetizer):
+    TERMINATOR = b"\n"
+
+    def __init__(
+        self, on_line: Callable[[bytes, int], None], on_lost: Callable[[BaseException | None], None]
+    ) -> None:
+        super().__init__()
+        self._on_line = on_line
+        self._on_lost = on_lost
+
+    def handle_packet(self, packet: bytes) -> None:
+        self._on_line(bytes(packet), monotonic_ns())
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        self.transport = None
+        self._on_lost(exc)
+
+
+def _new_set_event() -> Event:
+    event = Event()
+    event.set()
+    return event
+
+
 class TCS(BaseHardware):
-    _TEMP_RE: Pattern[bytes] = PrivateAttr(default=regex_compile(rb"[+-]?\d+\.\d+"))
+    _N_VALUES = 5
+    _RESET_SETTLE_S = 2.0
+    _FLOAT_RE = regex_compile(rb"[+-]?\d+\.\d+")
+    _INFO_RE = regex_compile(rb"(Firmware:\s+.*)")
+    _BATTERY_RE = regex_compile(rb"(?P<voltage>\d+\.\d+)v\s+(?P<percent>\d+)%")
+    _CALIBRATION_RE = regex_compile(rb"N(\d{3})")
 
     port: str = Field(
         ...,
@@ -40,8 +78,18 @@ class TCS(BaseHardware):
     timeout: float = Field(default=2.0, description="Timeout for read operations in seconds")
 
     _serial: Serial = PrivateAttr(default_factory=Serial)
+    _reader: ReaderThread[_TCSProtocol] = PrivateAttr()
+
+    _cmd_lock: RLock = PrivateAttr(default_factory=RLock)
+    _pending_lock: Lock = PrivateAttr(default_factory=Lock)
+    _pending: list[_PendingRequest] = PrivateAttr(default_factory=list)
+
+    _capturing: Event = PrivateAttr(default_factory=Event)
+    _capture_queue: SimpleQueue[tuple[int, ndarray]] = PrivateAttr(default_factory=SimpleQueue)
+
     _stimulus: TCSStimulus = PrivateAttr()
-    _trigger_done: Event = PrivateAttr(default_factory=Event)
+    _trigger_lock: Lock = PrivateAttr(default_factory=Lock)
+    _trigger_done: Event = PrivateAttr(default_factory=_new_set_event)
     _trigger_start: Event = PrivateAttr(default_factory=Event)
     _trigger_stop: Event = PrivateAttr(default_factory=Event)
     _trigger_thread: Thread = PrivateAttr()
@@ -50,76 +98,21 @@ class TCS(BaseHardware):
     def stimulus_running(self) -> bool:
         return not self._trigger_done.is_set()
 
-    def _open(self) -> None:
-        self._open_serial()
-
-        self._trigger_done.set()
-        self._trigger_start_thread()
-
-        self.execute_command(TCSCommand.SET_MAX_TEMPERATURE, int(self.maximum_temperature * 10))
-        self.execute_command(TCSCommand.DISPLAY_TEMPERATURES_DURING_STIMULATION)
-
-    def _close(self) -> None:
-        """Close the serial connection and clean up resources."""
-        self._stop_trigger_thread()
-        self._close_serial()
-
     def info(self) -> str:
-        """
-        Retrieve device information.
+        """Return firmware version, probe ID and probe type."""
+        result = self.execute_command(TCSCommand.READ_INFO, expected_pattern=self._INFO_RE)
+        if result is None:
+            raise RuntimeError(f"{type(self).__name__} Device info request timed out")
 
-        Returns
-        -------
-        str
-            Device information string containing firmware version, probe ID,
-            and probe type.
-
-        Raises
-        ------
-        RuntimeError
-            If info request times out or response format is invalid.
-        """
-        result = self.execute_command(
-            TCSCommand.READ_INFO, expected_pattern=regex_compile(rb"(Firmware:\s+.*)\n")
-        )
-
-        if result:
-            _, match = result
-            if not match:
-                raise RuntimeError("Info response did not match expected format")
-
-            return match.group(1).decode().replace("\r", "\n")
-
-        raise RuntimeError("Device info request timed out")
+        return result[1].group(1).decode(errors="replace").replace("\r", "\n").strip()
 
     def battery_info(self) -> dict[str, int | float]:
-        """
-        Retrieve battery status information.
+        """Return ``{'voltage': float (V), 'percentage': int}``."""
+        result = self.execute_command(TCSCommand.READ_BATTERY, expected_pattern=self._BATTERY_RE)
+        if result is None:
+            raise RuntimeError(f"{type(self).__name__} No response from device")
 
-        Returns
-        -------
-        dict
-            Dictionary with keys:
-            - 'voltage' (float): Battery voltage in volts
-            - 'percentage' (int): Battery charge percentage
-
-        Raises
-        ------
-        RuntimeError
-            If no response from device or response format is invalid.
-        """
-        result = self.execute_command(
-            TCSCommand.READ_BATTERY,
-            expected_pattern=regex_compile(rb"(?P<voltage>\d+\.\d+)v\s+(?P<percent>\d+)%"),
-        )
-        if not result:
-            raise RuntimeError("No response from device")
-
-        _, match = result
-
-        if not match:
-            raise RuntimeError("Battery response did not match expected format")
-
+        match = result[1]
         return {
             "voltage": float(match.group("voltage")),
             "percentage": int(match.group("percent")),
@@ -129,9 +122,9 @@ class TCS(BaseHardware):
         self,
         command: TCSCommand,
         *args: int,
-        expected_pattern: Pattern[Any] | None = None,
+        expected_pattern: Pattern[bytes] | None = None,
         timeout: float | None = None,
-    ) -> tuple[int, Match[bytes] | None] | None:
+    ) -> tuple[int, Match[bytes]] | None:
         """
         Execute a TCS command and optionally wait for a response.
 
@@ -139,114 +132,135 @@ class TCS(BaseHardware):
         ----------
         command : TCSCommand
             Command to execute.
-        *args : tuple
+        *args : int
             Arguments to format into the command.
-        expected_pattern : Pattern | None, default=None
-            Regex pattern expected in the response. If provided, blocks until
-            pattern is found or timeout occurs.
-        timeout : float | None, default=None
-            Timeout in seconds for waiting for expected pattern. If None,
-            uses timeout attribute.
+        expected_pattern : Pattern[bytes] | None
+            If given, block until a (non-sample) line matching it arrives.
+        timeout : float | None
+            Seconds to wait for the response. None uses ``response_timeout``.
 
         Returns
         -------
-        tuple[int, Match[bytes] | None] | None
-            Tuple containing (timestamp, match) if pattern was found and matched,
-            None if timeout occurred or no pattern was expected.
+        tuple[int, Match[bytes]] | None
+            ``(arrival_timestamp_ns, match)``, or None if no pattern was expected or the
+            response timed out.
 
         Raises
         ------
         RuntimeError
-            If serial connection is not open.
+            If the connection is not open or is lost while waiting.
         """
         self._ensure_open()
+        payload = command.format(*args)
 
-        self._write(command.format(*args))
-        return self._read(expected_pattern=expected_pattern, timeout=timeout)
+        if expected_pattern is None:
+            with self._cmd_lock:
+                self._write(payload)
+            return None
+
+        request = _PendingRequest(pattern=expected_pattern)
+        with self._cmd_lock:
+            with self._pending_lock:
+                self._pending.append(request)
+            try:
+                self._write(payload)
+                return self._await_response(request, timeout)
+            finally:
+                with self._pending_lock:
+                    if request in self._pending:
+                        self._pending.remove(request)
 
     def trigger(self, stimulus: TCSStimulus, *, wait: bool = False) -> None:
         """
-        Trigger a thermal stimulation protocol.
-
-        Parameters
-        ----------
-        stimulus : TCSStimulus
-            Stimulus configuration defining temperature profile and duration.
+        Start a thermal stimulation protocol in the background.
 
         Raises
         ------
         RuntimeError
-            If serial connection is not open.
-        ValueError
-            If stimulus is invalid or temperatures exceed maximum_temperature.
-
-        Notes
-        -----
-        This method starts a timer thread for stimulus duration and optionally
-        activates buzzer and trigger output.
+            If not open or a stimulus is already running.
+        TypeError, ValueError
+            If the stimulus is invalid or exceeds ``maximum_temperature``.
         """
-        if self.stimulus_running:
-            raise RuntimeError("Trigger already running")
-
         self._ensure_open()
         self._validate_stimulus(stimulus)
 
-        self._stimulus = stimulus
+        with self._trigger_lock:
+            if self.stimulus_running:
+                raise RuntimeError(f"{type(self).__name__} Trigger already running")
 
-        self._trigger_done.clear()
-        self._trigger_start.set()
+            self._stimulus = stimulus
+            self._trigger_done.clear()
+            self._trigger_start.set()
 
         if wait:
             self.trigger_wait()
 
-    def trigger_wait(self) -> bool:
-        self._trigger_done.wait()
+    def trigger_wait(self, timeout: float | None = None) -> bool:
+        """
+        Block until the running stimulus finishes.
+
+        Returns True when done, False on timeout. Raises RuntimeError if the stimulus failed.
+        """
+        if not self._trigger_done.wait(timeout):
+            return False
+
         return True
 
     def calibration(self, timeout: float = 30.0) -> float:
-        """
-        Perform automatic calibration of the TCS device.
+        """Run automatic calibration and return the neutral temperature in °C."""
+        if self.stimulus_running:
+            raise RuntimeError(
+                f"{type(self).__name__} Cannot calibrate while a stimulus is running"
+            )
 
-        Parameters
-        ----------
-        timeout : float, default=30.0
-            Maximum time in seconds to wait for calibration to complete.
-
-        Returns
-        -------
-        float
-            Calibration offset value in °C.
-
-        Raises
-        ------
-        RuntimeError
-            If serial connection is not open, calibration fails, or
-            response format is invalid.
-        """
-        self._ensure_open()
-
-        match = self.execute_command(
-            command=TCSCommand.AUTOMATIC_CALIBRATION,
-            expected_pattern=regex_compile(rb"N(\d{3})"),
-            timeout=timeout,
+        result = self.execute_command(
+            TCSCommand.AUTOMATIC_CALIBRATION, expected_pattern=self._CALIBRATION_RE, timeout=timeout
         )
+        if result is None:
+            raise RuntimeError(
+                f"{type(self).__name__} Calibration failed or timed out without response"
+            )
 
-        if match is None:
-            raise RuntimeError("Calibration failed or timed out without response")
-
-        _, match = match
-        if not match:
-            raise RuntimeError("Calibration response did not match expected format")
-
-        neutral_raw = int(match.group(1))
-        return neutral_raw / 10.0
+        return int(result[1].group(1)) / 10.0
 
     def reset(self) -> None:
-        """Reset the TCS device to its initial state."""
+        """Reset the device and re-apply the settings the reset wipes."""
         self._ensure_open()
+        if self.stimulus_running:
+            raise RuntimeError(f"{type(self).__name__} Cannot reset while a stimulus is running")
 
         self.execute_command(TCSCommand.RESET)
-        LOGGER.info("Reset successfully")
+        precise_sleep(self._RESET_SETTLE_S)
+        self._apply_settings()
+        LOGGER.info(f"{type(self).__name__} Reset successfully")
+
+    def _open(self) -> None:
+        self._trigger_stop.clear()
+        self._trigger_done.set()
+
+        self._open_serial()
+        self._start_trigger_thread()
+        self._apply_settings()
+
+    def _close(self) -> None:
+        self._stop_trigger_thread()
+        self._close_serial()
+
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+        return [("data", "float64", (self._N_VALUES,))]
+
+    def _start_capture(self) -> None:
+        self._capture_queue = SimpleQueue()
+        self._capturing.set()
+
+    def _stop_capture(self) -> None:
+        self._capturing.clear()
+
+    def _acquire_sample(self) -> tuple[int, ndarray] | None:
+        try:
+            return self._capture_queue.get(timeout=self.timeout)
+        except Empty:
+            return None
 
     def _open_serial(self) -> None:
         try:
@@ -259,150 +273,189 @@ class TCS(BaseHardware):
                 timeout=self.timeout,
             )
         except Exception as e:
-            raise RuntimeError("Serial initialization failed") from e
+            raise RuntimeError(f"{type(self).__name__} Serial initialization failed") from e
+
+        reader = ReaderThread(
+            self._serial, lambda: _TCSProtocol(self._handle_line, self._handle_connection_lost)
+        )
+        reader.name = "TCS Reader Thread"
+        reader.start()
+        reader.connect()
+        self._reader = reader
 
     def _close_serial(self) -> None:
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            self._reader.stop()
+            del self._reader
+
         if self._serial.is_open:
             self._serial.reset_input_buffer()
             self._serial.reset_output_buffer()
             self._serial.close()
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
-        return [(f"s{i}", "float64") for i in range(5)]
+    def _write(self, command: bytes) -> None:
+        written = self._reader.write(command)
 
-    def _write(self, command: bytes) -> int | None:
-        """
-        Write raw bytes to the serial port.
+        if written != len(command):
+            LOGGER.warning(
+                f"{type(self).__name__} Partial write: %s/%s bytes", written, len(command)
+            )
 
-        Parameters
-        ----------
-        command : bytes
-            Bytes to write to the serial port.
+    def _apply_settings(self) -> None:
+        self.execute_command(TCSCommand.SET_MAX_TEMPERATURE, round(self.maximum_temperature * 10))
+        self.execute_command(TCSCommand.DISPLAY_TEMPERATURES_DURING_STIMULATION)
 
-        Returns
-        -------
-        int | None
-            Number of bytes written, or None if write fails.
-
-        Raises
-        ------
-        RuntimeError
-            If serial connection is not open.
-
-        Notes
-        -----
-        This method flushes the serial buffer before writing.
-        """
-        self._serial.reset_input_buffer()
-        self._serial.flush()
-        LOGGER.debug(f"Sending command: {command}")
-
-        bytes_written = self._serial.write(command)
-        if bytes_written != len(command):
-            LOGGER.warning(f"Partial write: {bytes_written}/{len(command)} bytes")
-
-        return bytes_written
-
-    def _read(
-        self, expected_pattern: Pattern[Any] | None = None, timeout: float | None = None
-    ) -> tuple[int, Match[bytes] | None] | None:
-        if expected_pattern is None:
+    def _handle_line(self, line: bytes, timestamp: int) -> None:
+        if self._pending and self._dispatch_response(line, timestamp):
             return
 
-        if timeout is None:
-            timeout = self.timeout
+        values = self._FLOAT_RE.findall(line)
+        if len(values) != self._N_VALUES:
+            LOGGER.debug(f"{type(self).__name__} Ignoring unrecognised line:{line}")
+            return
 
-        deadline = monotonic_ns() + int(timeout * 1e9)
-        while monotonic_ns() < deadline:
-            line = self._serial.read_until(b"\n")
-            timestamp = monotonic_ns()
+        if not self._capturing.is_set():
+            return
 
-            if match := expected_pattern.search(line):
-                return (timestamp, match)
+        try:
+            self._capture_queue.put_nowait((timestamp, array([float(v) for v in values])))
+        except Full:
+            if not self._capture_overflow:  # warn once per capture, not at 100 Hz
+                self._capture_overflow = True
+                LOGGER.warning(f"{type(self).__name__} TCS capture queue full, dropping samples")
 
-        LOGGER.warning("Device response timed out")
-        return
+    def _dispatch_response(self, line: bytes, timestamp: int) -> bool:
+        with self._pending_lock:
+            for request in self._pending:
+                if match := request.pattern.search(line):
+                    request.match = match
+                    request.timestamp = timestamp
+                    self._pending.remove(request)
+                    request.done.set()
+                    return True
+        return False
+
+    def _handle_connection_lost(self, exc: BaseException | None) -> None:
+        if exc is not None and self._is_open:
+            LOGGER.error(f"{type(self).__name__} TCS serial connection lost: {exc}")
+            self._connection_error = exc
+
+        # Wake everyone waiting for a response; they will see the error.
+        with self._pending_lock:
+            for request in self._pending:
+                request.done.set()
+            self._pending.clear()
+
+    def _await_response(
+        self, request: _PendingRequest, timeout: float | None
+    ) -> tuple[int, Match[bytes]] | None:
+        request.done.wait(self.timeout if timeout is None else timeout)
+
+        if request.match is not None:
+            return request.timestamp, request.match
+
+        if self._connection_error is not None:
+            raise RuntimeError(
+                f"{type(self).__name__} TCS connection lost while waiting for a response"
+            ) from (self._connection_error)
+
+        LOGGER.warning(f"{type(self).__name__} Device response timed out")
+        return None
 
     def _validate_stimulus(self, stimulus: TCSStimulus) -> None:
         if not isinstance(stimulus, TCSStimulus):
-            raise TypeError(f"Stimulus must be a TCSStimulus instance, got {type(stimulus)}")
+            raise TypeError(
+                f"{type(self).__name__} Stimulus must be a TCSStimulus instance, "
+                "got {type(stimulus)}"
+            )
 
         if stimulus.target > self.maximum_temperature:
             raise ValueError(
-                f"Target temperature {stimulus.target} exceeds "
+                f"{type(self).__name__} Target temperature {stimulus.target} exceeds "
                 f"maximum temperature {self.maximum_temperature}"
             )
 
         if stimulus.baseline > self.maximum_temperature:
             raise ValueError(
-                f"Baseline temperature {stimulus.baseline} exceeds "
+                f"{type(self).__name__} Baseline temperature {stimulus.baseline} exceeds "
                 f"maximum temperature {self.maximum_temperature}"
             )
 
-    def _trigger(self) -> None:
-        for command in self._stimulus.build():
-            self._write(command)
+    def _sleep(self, seconds: float) -> bool:
+        if seconds <= 0:
+            return not self._trigger_stop.is_set()
 
-        precise_sleep(self._stimulus.pre_delay / 1000.0)
+        deadline = monotonic_ns() + int(seconds * 1e9)
+        coarse = seconds - 0.002
+        if coarse > 0 and self._trigger_stop.wait(coarse):
+            return False
+
+        precise_sleep(max(0.0, (deadline - monotonic_ns()) / 1e9))
+        return not self._trigger_stop.is_set()
+
+    def _run_stimulus(self, stimulus: TCSStimulus) -> None:
+        with self._cmd_lock:
+            for command in stimulus.build():
+                self._write(command)
+
+        if not self._sleep(stimulus.pre_delay / 1000.0):
+            return
+
         self.execute_command(TCSCommand.TRIGGER_STIMULATION)
-        now = monotonic_ns()
+        started = monotonic_ns()
 
         if self.beep:
-            self.execute_command(TCSCommand.BUZZER, min(999, self._stimulus.duration // 10), 44)
+            self.execute_command(TCSCommand.BUZZER, min(999, stimulus.duration // 10), 44)
 
         self.execute_command(
             TCSCommand.TRIGGER_CHANNEL_DURATION,
             self.trigger_out_channel,
-            max(1, min(999, self._stimulus.duration // 10)),
+            max(1, min(999, stimulus.duration // 10)),
         )
 
-        precise_sleep(
-            (
-                self._stimulus.duration
-                + self._stimulus.post_delay
-                - ((monotonic_ns() - now) / 1_000_000)
-            )
-            / 1000.0
-        )
+        elapsed_ms = (monotonic_ns() - started) / 1_000_000
+        self._sleep((stimulus.duration + stimulus.post_delay - elapsed_ms) / 1000.0)
 
-        self._trigger_done.set()
-
-    def _trigger_start_thread(self) -> None:
+    def _start_trigger_thread(self) -> None:
+        self._trigger_start.clear()
         self._trigger_thread = Thread(
             target=self._trigger_thread_func, daemon=True, name="TCS Trigger Thread"
         )
         self._trigger_thread.start()
 
     def _stop_trigger_thread(self) -> None:
+        thread = getattr(self, "_trigger_thread", None)
+        if thread is None:
+            return
+
         self._trigger_stop.set()
         self._trigger_start.set()
 
-        if hasattr(self, "_trigger_thread") and self._trigger_thread.is_alive():
-            self._trigger_thread.join()
+        if self.stimulus_running:
+            self._write(TCSCommand.HALT_STIMULATION.format())
+
+        self._trigger_thread.join()
+        if self._trigger_thread.is_alive():
+            LOGGER.warning(f"{type(self).__name__} Trigger thread did not stop gracefully")
             del self._trigger_thread
 
         self._trigger_stop.clear()
+        self._trigger_done.set()
 
     def _trigger_thread_func(self) -> None:
-        while not self._trigger_stop.is_set():
+        while True:
             self._trigger_start.wait()
             self._trigger_start.clear()
 
             if self._trigger_stop.is_set():
                 break
-
             try:
-                self._trigger()
+                self._run_stimulus(self._stimulus)
             except Exception as e:
-                LOGGER.exception(e)
+                if not self._trigger_stop.is_set():
+                    LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
+                    LOGGER.exception(e)
+                    self._write(TCSCommand.HALT_STIMULATION.format())
             finally:
                 self._trigger_done.set()
-
-    def _acquire_sample(self) -> ndarray | None:
-        line = self._serial.read_until(b"\n")
-        values = self._TEMP_RE.findall(line)
-
-        if len(values) != 5:
-            return None
-
-        return array([float(v) for v in values])

@@ -253,7 +253,7 @@ class Lepton(BaseHardware):
         else:
             libuvc.uvc_stop_streaming(self._devh)
 
-    def _acquire_sample(self) -> ndarray | None:
+    def _acquire_sample(self) -> tuple[int, ndarray] | None:
         if self._direct:
             # Continuous: the capture callback pushes frames (with an accurate timestamp)
             # straight into the buffer, so this thread only has to idle until stopped.
@@ -261,13 +261,17 @@ class Lepton(BaseHardware):
             return None
 
         # Finite: hand over the next frame delivered by the callback.
+        start: int = monotonic_ns()
         if not self._frame_ready.wait(FRAME_TIMEOUT_S):
             return None
+        end = monotonic_ns()
 
         self._frame_ready.clear()
-        return self._frame
 
-    # ------------------------------------------------------------------ frame callback
+        if self._frame is None:
+            return
+
+        return (start + end) // 2, self._frame
 
     def _on_raw_frame(self, raw: ndarray, timestamp: int) -> None:
         if self._direct:
@@ -304,8 +308,6 @@ class Lepton(BaseHardware):
             self._on_raw_frame(raw, ts)
 
         return CFUNCTYPE(None, POINTER(UvcFrame), c_void_p)(_on_frame)
-
-    # ------------------------------------------------------------------ device setup
 
     def _open_windows(self) -> None:
         cci, capture_cls, _ = _windows_sdk()
