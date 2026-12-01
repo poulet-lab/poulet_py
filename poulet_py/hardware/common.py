@@ -59,9 +59,6 @@ class BaseHardware(BaseModel, ABC):
     def open(self) -> None:
         if self._is_open:
             return
-        try:
-            self._open()
-            self._set_buffer()
 
         self._is_open = True
 
@@ -72,9 +69,9 @@ class BaseHardware(BaseModel, ABC):
             if self.acquisition_type == AcquisitionType.CONTINUOUS:
                 self._start_capture()
                 self._start_acquisition_thread()
-        except Exception:
+        except Exception as e:
             self.close()
-            raise
+            raise RuntimeError(f"{type(self).__name__} Failed to open") from e
 
     def close(self) -> None:
         self._is_open = False
