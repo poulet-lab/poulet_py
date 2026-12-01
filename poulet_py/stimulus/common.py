@@ -18,9 +18,9 @@ class BaseStimulus(BaseModel, ABC):
     post_delay: int = Field(default=0, ge=0)
 
     @abstractmethod
-    def build(self, *args, **kwargs) -> Any: ...
+    def build(self, *args: tuple[Any], **kwargs: dict[str, Any]) -> Any: ...
 
 
 class EmptyStimulus(BaseStimulus):
-    def build(self, *args, **kwargs) -> Any:
+    def build(self, *args: tuple[Any], **kwargs: dict[str, Any]) -> Any:
         return

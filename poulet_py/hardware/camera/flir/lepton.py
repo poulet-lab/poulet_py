@@ -1,32 +1,54 @@
-from __future__ import annotations
-
-import importlib
-import platform
-import sys
-import time
-from collections.abc import Callable
-from ctypes import (
-    CFUNCTYPE,
-    POINTER,
-    Structure,
-    byref,
-    c_uint16,
-    c_void_p,
-    cast,
-    sizeof,
-)
-from dataclasses import dataclass
-from pathlib import Path
-from queue import Empty, Full, Queue
-from time import monotonic_ns
-from typing import Any, Literal, Self
-
 try:
-    import numpy as np
-    from numpy.typing import NDArray
-    from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+    from ctypes import (
+        CFUNCTYPE,
+        POINTER,
+        byref,
+        c_uint16,
+        c_void_p,
+        cast,
+        create_string_buffer,
+        sizeof,
+    )
+    from functools import cache
+    from pathlib import Path
+    from platform import architecture
+    from sys import path as sys_path
+    from threading import Event
+    from time import monotonic_ns
+    from typing import Any
 
-    from poulet_py import LOGGER
+    from numpy import fromiter, ndarray
+    from numpy.ctypeslib import as_array
+    from pydantic import Field, PrivateAttr
+
+    from poulet_py import SETTINGS, AcquisitionType
+    from poulet_py.hardware import BaseHardware
+    from poulet_py.hardware.camera.flir.uvctypes import (
+        OEM_UNIT_ID,
+        RAD_UNIT_ID,
+        SYS_UNIT_ID,
+        UVC_FRAME_FORMAT_Y16,
+        VS_FMT_GUID_Y16,
+        FFCMode,
+        Gain,
+        RadFluxLinearParams,
+        UvcContext,
+        UvcDeviceHandle,
+        UvcFrame,
+        UVCStreamCtrl,
+        call_extension_unit,
+        check_result,
+        libuvc,
+        perform_manual_ffc,
+        set_extension_unit,
+        uvc_get_frame_formats_by_guid,
+        uvc_list_devices,
+    )
+
+    _IS_WINDOWS: bool = SETTINGS.system == "Windows"
+
+    if _IS_WINDOWS:
+        from ctypes import windll
 except ImportError as e:
     raise ImportError(
         """
@@ -38,613 +60,363 @@ Missing 'camera' module. Install options:
     ) from e
 
 
-GainMode = Literal["high", "low", "auto"]
-FfcMode = Literal["auto", "manual", "external"]
+FRAME_TIMEOUT_S = 3.0  # longer than the ~1 s video freeze during an FFC
+EMISSIVITY_SCALE = 8192  # Lepton fixed point: 8192 == 1.0
+RAD_FLUX_LINEAR_CTRL = (0xBC >> 2) + 1  # same control id for get (0xBC) and set (0xBD)
 
 
-class LeptonRadFluxLinearParams(Structure):
-    """Lepton RAD Flux Linear Parameters (eight 16-bit words)."""
+@cache
+def _windows_sdk() -> tuple[Any, Any, Any]:
+    """Load the LeptonUVC .NET assemblies (once) and return (CCI, IR16Capture, NewBytesFrameEvent)."""
+    folder = "x64" if architecture()[0] == "64bit" else "x86"
+    artifacts = Path(__file__).resolve().parents[4] / "artifacts" / "leptonUVC" / folder
+    if not artifacts.exists():
+        raise FileNotFoundError(f"LeptonUVC dlls not found in {artifacts}")
 
-    _fields_ = [
-        ("sceneEmissivity", c_uint16),
-        ("TBkgK", c_uint16),
-        ("tauWindow", c_uint16),
-        ("TWindowK", c_uint16),
-        ("tauAtm", c_uint16),
-        ("TAtmK", c_uint16),
-        ("reflWindow", c_uint16),
-        ("TReflK", c_uint16),
-    ]
-
-
-@dataclass(frozen=True, slots=True)
-class ThermalFrame:
-    """One Python-owned Y16 frame received from libuvc."""
-
-    timestamp: int
-    sequence: int
-    raw: NDArray[np.uint16]
-
-
-def _load_uvctypes() -> Any:
-    """Load the frozen ctypes/libuvc compatibility module on demand."""
+    if str(artifacts) not in sys_path:
+        sys_path.append(str(artifacts))
 
     try:
-        uvc = importlib.import_module("poulet_py.hardware.camera.flir.uvctypes")
-    except Exception as e:
-        raise RuntimeError("Failed to load the libuvc compatibility layer") from e
+        import clr  # noqa: PLC0415
 
-    if not hasattr(uvc, "libuvc"):
-        raise RuntimeError("libuvc could not be loaded")
-    return uvc
+        clr.AddReference("LeptonUVC")
+        clr.AddReference("ManagedIR16Filters")
+        from IR16Filters import IR16Capture, NewBytesFrameEvent  # noqa: PLC0415
+        from Lepton import CCI  # noqa: PLC0415
+    except ImportError as e:
+        raise RuntimeError("Windows LeptonUVC dependencies are unavailable") from e
+
+    return CCI, IR16Capture, NewBytesFrameEvent
 
 
-class Lepton(BaseModel):
-    """Hardware interface for a PureThermal-attached FLIR Lepton 3.5.
+def _com_init() -> bool:
+    """Initialize COM on this thread. Returns True if a matching _com_uninit() is required."""
+    return windll.ole32.CoInitializeEx(None, 0x2) >= 0  # COINIT_APARTMENTTHREADED
 
-    Frames remain raw TLinear Y16 values. With the camera's expected 0.01 K
-    TLinear resolution, Celsius conversion is ``raw * 0.01 - 273.15``. This
-    assumption is reported by :meth:`info` but is not yet verified by readback.
-    """
 
-    model_config = ConfigDict(validate_assignment=True)
+def _com_uninit() -> None:
+    windll.ole32.CoUninitialize()
 
+
+class Lepton(BaseHardware):
+    device: int | str = Field(
+        default=0,
+        description=(
+            "Windows: device index or name. "
+            "Linux/macOS: index or USB serial number (see get_available_devices)"
+        ),
+    )
     emissivity: float = Field(
         default=0.95,
         ge=0.01,
         le=1.0,
         description="Scene emissivity used by the Lepton TLinear calculation",
     )
-
-    gain_mode: GainMode = Field(
-        default="high",
-        description="Lepton gain mode (high, low, or auto)",
+    gain: Gain = Field(default=Gain.HIGH, description="Lepton gain mode (high, low, or auto)")
+    ffc_mode: FFCMode = Field(
+        default=FFCMode.AUTO, description="Lepton FFC shutter mode (auto, manual, or external)"
     )
 
-    ffc_mode: FfcMode = Field(
-        default="auto", description="Lepton FFC shutter mode (auto, manual, or external)"
-    )
+    # Windows (CCI + DirectShow)
+    _lep: Any = PrivateAttr(default=None)
+    _reader: Any = PrivateAttr(default=None)
+    _com_initialized: bool = PrivateAttr(default=False)
 
-    # only during initialization
-    frame_queue_size: int = Field(
-        default=4,
-        ge=1,
-        description="Maximum copied frames waiting for a consumer",
-    )
-
-    frame_timeout_s: float = Field(
-        default=0.25,
-        gt=0,
-        description="Default read timeout in seconds",
-    )
-
-    _uvc: Any = PrivateAttr(default=None)
+    # Linux / macOS (libuvc)
     _ctx: Any = PrivateAttr(default=None)
-    _device: Any = PrivateAttr(default=None)
-    _device_handle: Any = PrivateAttr(default=None)
+    _dev: Any = PrivateAttr(default=None)
+    _devh: Any = PrivateAttr(default=None)
     _stream_ctrl: Any = PrivateAttr(default=None)
-    _callback: Any = PrivateAttr(default=None)
-    _frames: Queue[ThermalFrame] = PrivateAttr()
-    _flux_linear_params: LeptonRadFluxLinearParams | None = PrivateAttr(default=None)
-    _windows_camera: Any = PrivateAttr(default=None)
     _frame_rate: float | None = PrivateAttr(default=None)
 
-    _is_windows: bool = PrivateAttr(default=False)
-    _is_open: bool = PrivateAttr(default=False)
-    _is_streaming: bool = PrivateAttr(default=False)
-    _dropped_frames: int = PrivateAttr(default=0)
-    _width: int = PrivateAttr(default=160)
-    _height: int = PrivateAttr(default=120)
+    # Shared
+    _callback: Any = PrivateAttr(default=None)
+    _width: int = PrivateAttr(default=0)
+    _height: int = PrivateAttr(default=0)
+    _streaming: bool = PrivateAttr(default=False)
+    _direct: bool = PrivateAttr(default=False)  # callback writes straight into the ring buffer
+    _frame: ndarray | None = PrivateAttr(default=None)
+    _frame_ready: Event = PrivateAttr(default_factory=Event)
 
-    _windows_sequence: int = PrivateAttr(default=0)
-    _LIBUVC_FRAME_FORMAT_GREY16: int = PrivateAttr(default=10)
-
-    def model_post_init(self, __context: Any) -> None:
-        self._frames = Queue(maxsize=self.frame_queue_size)
-        self._is_windows = platform.system() == "Windows"
-
-    @property
-    def is_open(self) -> bool:
-        return self._is_open
-
-    @property
-    def frame_size(self) -> tuple[int, int]:
-        return self._width, self._height
-
-    def open(self) -> None:
-        """Open the camera and negotiate its first Y16 stream format."""
-
-        if self._is_open:
-            return
-
-        if self._is_windows:
-            if self._windows_camera is None:
-                self._windows_camera = CameraWindows(self._receive_windows_frame)
+    @staticmethod
+    def get_available_devices() -> list[dict[str, str | int]]:
+        """Windows: [{index, name}]. Linux/macOS: [{index, name, serial}] of PureThermal boards."""
+        if _IS_WINDOWS:
+            cci = _windows_sdk()[0]
+            initialized = _com_init()
             try:
-                self._windows_camera.open()
-                self._windows_camera.set_emissivity(self.emissivity)
-            except Exception:
-                self._windows_camera.close()
-                raise
-            self._is_open = True
-            return
+                return [
+                    {"index": idx, "name": dev.Name} for idx, dev in enumerate(cci.GetDevices())
+                ]
+            finally:
+                if initialized:
+                    _com_uninit()
 
-        self._uvc = _load_uvctypes()
-        uvc = self._uvc
-        ctx = POINTER(uvc.uvc_context)()
-        device = POINTER(uvc.uvc_device)()
-        device_handle = POINTER(uvc.uvc_device_handle)()
-        stream_ctrl = uvc.uvc_stream_ctrl()
-
+        ctx = POINTER(UvcContext)()
+        check_result(libuvc.uvc_init(byref(ctx), None), "uvc_init")
         try:
-            result = uvc.libuvc.uvc_init(byref(ctx), 0)
-
-            if result < 0:
-                raise RuntimeError(f"uvc_init failed: {result}")
-            self._ctx = ctx
-
-            # This could allow for different devices, but for now we just use the first one found
-            # For that the o placeholder would need to be the correct serial number of the device
-            result = uvc.libuvc.uvc_find_device(
-                ctx,
-                byref(device),
-                uvc.PT_USB_VID,
-                uvc.PT_USB_PID,
-                0,
-            )
-            if result < 0:
-                raise RuntimeError(f"uvc_find_device failed: {result}")
-            self._device = device
-
-            result = uvc.libuvc.uvc_open(device, byref(device_handle))
-            if result < 0:
-                raise RuntimeError(f"uvc_open failed: {result}")
-            self._device_handle = device_handle
-
-            frame_formats = uvc.uvc_get_frame_formats_by_guid(
-                device_handle,
-                uvc.VS_FMT_GUID_Y16,
-            )
-            if not frame_formats:
-                raise RuntimeError("PureThermal device does not expose a Y16 format")
-
-            frame_format = frame_formats[0]
-            if frame_format.dwDefaultFrameInterval <= 0:
-                raise RuntimeError("PureThermal returned an invalid frame interval")
-
-            self._width = int(frame_format.wWidth)
-            self._height = int(frame_format.wHeight)
-            self._frame_rate = 1e7 / float(frame_format.dwDefaultFrameInterval)
-
-            result = uvc.libuvc.uvc_get_stream_ctrl_format_size(
-                device_handle,
-                byref(stream_ctrl),
-                self._LIBUVC_FRAME_FORMAT_GREY16,
-                self._width,
-                self._height,
-                int(self._frame_rate),
-            )
-
-            if result < 0:
-                raise RuntimeError(f"Y16 stream negotiation failed: {result}")
-
-            self._stream_ctrl = stream_ctrl
-            self._install_callback()
-            self._write_emissivity(self.emissivity)
-            self._is_open = True
-            LOGGER.info(
-                "Opened PureThermal Y16 stream %sx%s at %.3f fps",
-                self._width,
-                self._height,
-                self._frame_rate,
-            )
-        except Exception:
-            self._release_uvc_resources()
-            raise
-
-    def start_streaming(self) -> None:
-        """Start continuous frame delivery through the libuvc callback."""
-
-        if self._is_streaming:
-            return
-        if not self._is_open:
-            self.open()
-
-        self.clear_frames()
-        self._dropped_frames = 0
-
-        if self._is_windows:
-            self._windows_camera.start_streaming()
-        else:
-            result = self._uvc.libuvc.uvc_start_streaming(
-                self._device_handle,
-                byref(self._stream_ctrl),
-                self._callback,
-                None,
-                0,
-            )
-            if result < 0:
-                raise RuntimeError(f"uvc_start_streaming failed: {result}")
-
-        self._is_streaming = True
-        try:
-            # Sequence: stream first, then FFC and gain.
-            self._apply_ffc_mode(self.ffc_mode)
-            self._apply_gain_mode(self.gain_mode)
-        except Exception:
-            self.stop_streaming()
-            raise
-        # if frames were recorded during the FFC and gain application, they are now dropped.
-        self.clear_frames()
-        self._dropped_frames = 0
-
-        LOGGER.info("Started PureThermal stream")
-
-    def stop_streaming(self) -> None:
-        """Stop frame delivery without releasing the camera handle."""
-
-        if not self._is_streaming:
-            return
-
-        if self._is_windows:
-            self._windows_camera.stop_streaming()
-        else:
-            self._uvc.libuvc.uvc_stop_streaming(self._device_handle)
-
-        self._is_streaming = False
-        LOGGER.info("Stopped PureThermal stream")
-
-    def close(self) -> None:
-        """Stop streaming and release every camera/libuvc resource."""
-
-        try:
-            self.stop_streaming()
+            devices = uvc_list_devices(ctx)
+            for dev, _ in devices:
+                libuvc.uvc_unref_device(dev)
+            return [info for _, info in devices]
         finally:
-            if self._is_windows:
-                if self._windows_camera is not None:
-                    self._windows_camera.close()
-            else:
-                self._release_uvc_resources()
-            self._is_streaming = False
-            self._is_open = False
-            self._flux_linear_params = None
-            self.clear_frames()
+            libuvc.uvc_exit(ctx)
 
-    def read_sample(self, timeout: float | None = None) -> ThermalFrame | None:
-        """Return the next copied frame, or ``None`` when the timeout expires."""
+    def info(self) -> dict[str, str | int | float]:
+        self._ensure_open()
+        res: dict[str, str | int | float] = {"width": self._width, "height": self._height}
 
-        self._ensure_streaming()
-        wait = self.frame_timeout_s if timeout is None else timeout
-        if wait < 0:
-            raise ValueError("timeout must be non-negative")
+        if not _IS_WINDOWS:
+            part_number = create_string_buffer(32)
+            check_result(call_extension_unit(self._devh, OEM_UNIT_ID, 8, part_number, 32), "part #")
+            serial = create_string_buffer(8)
+            check_result(call_extension_unit(self._devh, SYS_UNIT_ID, 3, serial, 8), "serial #")
 
-        try:
-            return self._frames.get(timeout=wait)
-        except Empty:
+            res["frame_rate"] = self._frame_rate or 0.0
+            res["part_number"] = part_number.value.decode(errors="ignore")
+            res["serial_number"] = int.from_bytes(serial.raw, "little")
+
+        return res
+
+    def perform_ffc(self) -> None:
+        """Trigger a flat-field correction (needed periodically when ffc_mode is 'manual')."""
+        self._ensure_open()
+        if _IS_WINDOWS:
+            self._lep.sys.RunFFCNormalization()
+        else:
+            perform_manual_ffc(self._devh)
+
+    # ------------------------------------------------------------------ BaseHardware hooks
+
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+        return [("data", "uint16", (self._height, self._width))]
+
+    def _open(self) -> None:
+        # No cleanup here: BaseHardware.open() calls close() -> _close() on any failure
+        self._callback = self._make_callback()
+
+        if _IS_WINDOWS:
+            self._open_windows()
+        else:
+            self._open_libuvc()
+
+        self._set_gain()
+        self._set_ffc_mode()
+        self._set_emissivity()
+
+    def _close(self) -> None:
+        self._stop_capture()
+        self._callback = None
+
+        if _IS_WINDOWS:
+            self._reader = None
+            self._lep = None
+            if self._com_initialized:
+                _com_uninit()
+                self._com_initialized = False
+            return
+
+        if self._devh:
+            libuvc.uvc_close(self._devh)
+        if self._dev:
+            libuvc.uvc_unref_device(self._dev)
+        if self._ctx:
+            libuvc.uvc_exit(self._ctx)
+        self._devh = self._dev = self._ctx = None
+
+    def _start_capture(self) -> None:
+        if self._streaming:
+            return
+
+        self._frame_ready.clear()
+        self._direct = self.acquisition_type == AcquisitionType.CONTINUOUS
+
+        if _IS_WINDOWS:
+            self._reader.RunGraph()
+        else:
+            result = libuvc.uvc_start_streaming(
+                self._devh, byref(self._stream_ctrl), self._callback, None, 0
+            )
+            check_result(result, "uvc_start_streaming")
+
+        self._streaming = True
+
+    def _stop_capture(self) -> None:
+        if not self._streaming:
+            return
+
+        self._streaming = False
+        self._direct = False
+
+        if _IS_WINDOWS:
+            self._reader.StopGraph()
+        else:
+            libuvc.uvc_stop_streaming(self._devh)
+
+    def _acquire_sample(self) -> ndarray | None:
+        if self._direct:
+            # Continuous: the capture callback pushes frames (with an accurate timestamp)
+            # straight into the buffer, so this thread only has to idle until stopped.
+            self._stop_acquisition_event.wait(0.5)
             return None
 
-    def clear_frames(self) -> None:
-        """Discard frames currently waiting in the driver queue."""
+        # Finite: hand over the next frame delivered by the callback.
+        if not self._frame_ready.wait(FRAME_TIMEOUT_S):
+            return None
 
-        while True:
-            try:
-                self._frames.get_nowait()
-            except Empty:
-                return
+        self._frame_ready.clear()
+        return self._frame
 
-    def set_emissivity(self, emissivity: float) -> None:
-        """Apply scene emissivity while preserving the other flux parameters."""
+    # ------------------------------------------------------------------ frame callback
 
-        self._ensure_open()
-        old_value = self.emissivity
-        self.emissivity = emissivity
-        try:
-            self._write_emissivity(self.emissivity)
-        except Exception:
-            self.emissivity = old_value
-            raise
-        if self._is_streaming:
-            self.clear_frames()
-
-    def set_ffc_mode(self, mode: FfcMode) -> None:
-        """Set automatic, manual, or externally controlled FFC shutter mode."""
-        self._ensure_open()
-        old_mode = self.ffc_mode
-        self.ffc_mode = mode
-        try:
-            self._apply_ffc_mode(self.ffc_mode)
-        except Exception:
-            self.ffc_mode = old_mode
-            raise
-        if self._is_streaming:
-            self.clear_frames()
-
-    def set_gain_mode(self, mode: GainMode) -> None:
-        """Set high, low, or automatic Lepton gain mode."""
-        self._ensure_open()
-        old_mode = self.gain_mode
-        self.gain_mode = mode
-        try:
-            self._apply_gain_mode(self.gain_mode)
-        except Exception:
-            self.gain_mode = old_mode
-            raise
-        if self._is_streaming:
-            self.clear_frames()
-
-    def perform_manual_ffc(self) -> None:
-        """Run one flat-field correction normalization."""
-        # Needs changes to uvctypes to read back changes and not silently assume changes
-        self._ensure_open()
-        if self._is_windows:
-            self._windows_camera.perform_manual_ffc()
+    def _on_raw_frame(self, raw: ndarray, timestamp: int) -> None:
+        if self._direct:
+            self._sample_to_buffer(raw, timestamp)
         else:
-            self._uvc.perform_manual_ffc(self._device_handle)
-        if self._is_streaming:
-            self.clear_frames()
+            self._frame = raw
+            self._frame_ready.set()
 
-    def info(self) -> dict[str, Any]:
-        """Return the effective hardware configuration known to this driver."""
+    def _make_callback(self) -> Any:
+        if _IS_WINDOWS:
+            new_frame_event = _windows_sdk()[2]
 
-        self._ensure_open()
-        return {
-            "width": self._width,
-            "height": self._height,
-            "frame_rate": self._frame_rate,
-            "pixel_format": "Y16",
-            "emissivity": self.emissivity,
-            "gain_mode": self.gain_mode,
-            "ffc_mode": self.ffc_mode,
-            "tlinear_resolution_kelvin": 0.01,
-            "tlinear_state_verified": False,
-            "dropped_frames": self._dropped_frames,
-        }
+            def _on_frame(array: Any, width: int, height: int) -> None:
+                ts = monotonic_ns()
+                raw = fromiter(array, dtype="uint16", count=width * height).reshape(height, width)
+                self._on_raw_frame(raw, ts)
 
-    def _install_callback(self) -> None:
-        callback_type = CFUNCTYPE(None, POINTER(self._uvc.uvc_frame), c_void_p)
+            return new_frame_event(_on_frame)
 
-        def on_frame(frame: Any, _userptr: Any) -> None:
+        def _on_frame(frame: Any, _userptr: Any) -> None:
+            ts = monotonic_ns()
             if not frame:
                 return
-            timestamp = monotonic_ns()
+
             contents = frame.contents
             width = int(contents.width)
             height = int(contents.height)
-            expected_bytes = 2 * width * height
-            if (
-                not contents.data
-                or width != self._width
-                or height != self._height
-                or contents.data_bytes != expected_bytes
-            ):
-                self._dropped_frames += 1
+            if contents.data_bytes != width * height * 2:
                 return
 
-            data_pointer = cast(contents.data, POINTER(c_uint16))
-            raw = np.ctypeslib.as_array(data_pointer, shape=(width * height,))
-            raw = raw.reshape(height, width).copy()
-            self._enqueue_frame(
-                ThermalFrame(
-                    timestamp=timestamp,
-                    sequence=int(contents.sequence),
-                    raw=raw,
+            data = cast(contents.data, POINTER(c_uint16))
+            # libuvc reuses its buffer after the callback returns, so copy
+            raw = as_array(data, shape=(height, width)).copy()
+            self._on_raw_frame(raw, ts)
+
+        return CFUNCTYPE(None, POINTER(UvcFrame), c_void_p)(_on_frame)
+
+    # ------------------------------------------------------------------ device setup
+
+    def _open_windows(self) -> None:
+        cci, capture_cls, _ = _windows_sdk()
+        self._com_initialized = _com_init()
+
+        devices = list(cci.GetDevices())
+        if isinstance(self.device, int):
+            if not 0 <= self.device < len(devices):
+                raise RuntimeError(
+                    f"Device index {self.device} out of range ({len(devices)} found)"
                 )
-            )
+            device = devices[self.device]
+        else:
+            device = next((d for d in devices if d.Name == self.device), None)
+            if device is None:
+                raise RuntimeError(f"Device '{self.device}' not found")
 
-        # ctypes callbacks must remain referenced for the full stream lifetime.
-        self._callback = callback_type(on_frame)
-
-    def _receive_windows_frame(self, raw: NDArray[np.uint16]) -> None:
-        timestamp = monotonic_ns()
-        self._windows_sequence += 1
-        self._enqueue_frame(
-            ThermalFrame(
-                timestamp=timestamp,
-                sequence=self._windows_sequence,
-                raw=raw.copy(),
-            )
-        )
-
-    def _enqueue_frame(self, sample: ThermalFrame) -> None:
-        try:
-            self._frames.put_nowait(sample)
-            return
-        except Full:
-            pass
-
-        try:
-            self._frames.get_nowait()
-            self._dropped_frames += 1
-        except Empty:
-            pass
-
-        try:
-            self._frames.put_nowait(sample)
-        except Full:
-            # A race must never block the libuvc callback.
-            self._dropped_frames += 1
-
-    def _write_emissivity(self, emissivity: float) -> None:
-        if self._is_windows:
-            self._windows_camera.set_emissivity(emissivity)
-            return
-
-        if self._flux_linear_params is None:
-            params = LeptonRadFluxLinearParams()
-            control_id = (0xBC >> 2) + 1
-            result = self._uvc.call_extension_unit(
-                self._device_handle,
-                self._uvc.RAD_UNIT_ID,
-                control_id,
-                byref(params),
-                sizeof(params),
-            )
-            if result < 0:
-                raise RuntimeError(f"Failed to read radiometry parameters: {result}")
-            self._flux_linear_params = params
-
-        self._flux_linear_params.sceneEmissivity = round(emissivity * 8192)
-        control_id = (0xBD >> 2) + 1
-        result = self._uvc.set_extension_unit(
-            self._device_handle,
-            self._uvc.RAD_UNIT_ID,
-            control_id,
-            byref(self._flux_linear_params),
-            sizeof(self._flux_linear_params),
-        )
-        if result < 0:
-            raise RuntimeError(f"Failed to set emissivity to {emissivity}: {result}")
-
-    def _apply_ffc_mode(self, mode: FfcMode) -> None:
-        if self._is_windows:
-            self._windows_camera.set_ffc_mode(mode)
-            return
-
-        setters = {
-            "auto": self._uvc.set_auto_ffc,
-            "manual": self._uvc.set_manual_ffc,
-            "external": self._uvc.set_external_ffc,
-        }
-        setters[mode](self._device_handle)
-
-    def _apply_gain_mode(self, mode: GainMode) -> None:
-        if self._is_windows:
-            self._windows_camera.set_gain_mode(mode)
-            return
-
-        setters = {
-            "high": self._uvc.set_gain_high,
-            "low": self._uvc.set_gain_low,
-            "auto": self._uvc.set_gain_auto,
-        }
-        setters[mode](self._device_handle)
-
-    def _release_uvc_resources(self) -> None:
-        if self._uvc is None:
-            return
-
-        if self._device_handle:
-            self._uvc.libuvc.uvc_close(self._device_handle)
-        if self._device:
-            self._uvc.libuvc.uvc_unref_device(self._device)
-        if self._ctx:
-            self._uvc.libuvc.uvc_exit(self._ctx)
-
-        self._callback = None
-        self._stream_ctrl = None
-        self._device_handle = None
-        self._device = None
-        self._ctx = None
-        self._uvc = None
-
-    def _ensure_open(self) -> None:
-        if not self._is_open:
-            raise RuntimeError("ThermalCamera needs to be opened first")
-
-    def _ensure_streaming(self) -> None:
-        if not self._is_streaming:
-            raise RuntimeError("ThermalCamera needs to be streaming first")
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
-
-
-class CameraWindows:
-    """Compatibility adapter for the existing Windows LeptonUVC route."""
-
-    def __init__(self, on_frame: Callable[[NDArray[np.uint16]], None]) -> None:
-        try:
-            import clr
-            import pythoncom
-        except ImportError as e:
-            raise RuntimeError("Windows LeptonUVC dependencies are unavailable") from e
-
-        folder = "x64" if platform.architecture()[0] == "64bit" else "x86"
-        source_root = Path(__file__).resolve().parents[3]
-        package_root = Path(__file__).resolve().parents[2]
-        candidates = (
-            source_root / "artifacts" / "leptonUVC" / folder,
-            package_root / "artifacts" / "leptonUVC" / folder,
-        )
-        artifacts = next((path for path in candidates if path.exists()), candidates[0])
-        if str(artifacts) not in sys.path:
-            sys.path.append(str(artifacts))
-
-        clr.AddReference("LeptonUVC")
-        clr.AddReference("ManagedIR16Filters")
-        from IR16Filters import IR16Capture, NewBytesFrameEvent
-        from Lepton import CCI
-
-        self._pythoncom = pythoncom
-        self._cci = CCI
-        self._capture_type = IR16Capture
-        self._callback_type = NewBytesFrameEvent
-        self._on_frame = on_frame
-        self._device: Any = None
-        self._reader: Any = None
-        self._callback: Any = None
-        self._latest_frame: NDArray[np.uint16] | None = None
-        self._com_initialized = False
-        self._streaming = False
-
-    def open(self) -> None:
-        self._pythoncom.CoInitialize()
-        self._com_initialized = True
-        time.sleep(1)
-        devices = [d for d in self._cci.GetDevices() if d.Name.startswith("PureThermal")]
-        if len(devices) != 1:
-            raise RuntimeError(f"Expected one PureThermal device, found {len(devices)}")
-
-        self._device = devices[0].Open()
-        self._reader = self._capture_type()
-        self._callback = self._callback_type(self._add_frame)
+        self._lep = device.Open()
+        self._reader = capture_cls()
         self._reader.SetupGraphWithBytesCallback(self._callback)
 
-    def _add_frame(self, array: Any, width: int, height: int) -> None:
-        raw = np.fromiter(array, dtype=np.uint16).reshape(height, width).copy()
-        self._latest_frame = raw
-        self._on_frame(raw)
-
-    def start_streaming(self) -> None:
+        # The frame size is only known once a frame arrives: run the graph briefly to learn it.
+        self._frame_ready.clear()
         self._reader.RunGraph()
-        self._streaming = True
-
-    def stop_streaming(self) -> None:
-        if self._streaming:
+        try:
+            if not self._frame_ready.wait(FRAME_TIMEOUT_S * 2):
+                raise RuntimeError("No frame received from the camera")
+        finally:
             self._reader.StopGraph()
-            self._streaming = False
 
-    def close(self) -> None:
-        self.stop_streaming()
-        if self._com_initialized:
-            self._pythoncom.CoUninitialize()
-            self._com_initialized = False
+        self._height, self._width = self._frame.shape
 
-    def set_emissivity(self, emissivity: float) -> None:
-        params = self._device.rad.GetFluxLinearParams()
-        if hasattr(params, "sceneEmissivity"):
-            field = "sceneEmissivity"
-        elif hasattr(params, "SceneEmissivity"):
-            field = "SceneEmissivity"
-        else:
-            raise AttributeError("FluxLinearParams has no scene-emissivity field")
-        setattr(params, field, round(float(emissivity) * 8192))
-        self._device.rad.SetFluxLinearParams(params)
+    def _open_libuvc(self) -> None:
+        self._ctx = POINTER(UvcContext)()
+        check_result(libuvc.uvc_init(byref(self._ctx), None), "uvc_init")
 
-    def set_ffc_mode(self, mode: FfcMode) -> None:
-        shutter = self._device.sys.GetFfcShutterModeObj()
-        shutter.shutterMode = getattr(self._cci.Sys.FfcShutterMode, mode.upper())
-        self._device.sys.SetFfcShutterModeObj(shutter)
+        # keep the selected device, release the references of all the others
+        for dev, info in uvc_list_devices(self._ctx):
+            wanted = info["index"] if isinstance(self.device, int) else info["serial"]
+            if self._dev is None and wanted == self.device:
+                self._dev = dev
+            else:
+                libuvc.uvc_unref_device(dev)
 
-    def set_gain_mode(self, mode: GainMode) -> None:
-        self._device.sys.SetGainMode(getattr(self._cci.Sys.GainMode, mode.upper()))
+        if self._dev is None:
+            raise RuntimeError(f"PureThermal device {self.device!r} not found")
 
-    def perform_manual_ffc(self) -> None:
-        self._device.sys.RunFFCNormalization()
+        self._devh = POINTER(UvcDeviceHandle)()
+        check_result(libuvc.uvc_open(self._dev, byref(self._devh)), "uvc_open")
 
-    def get_frame(self) -> NDArray[np.uint16] | None:
-        return self._latest_frame
+        formats = uvc_get_frame_formats_by_guid(self._devh, VS_FMT_GUID_Y16)
+        if not formats:
+            raise RuntimeError("PureThermal device does not expose a Y16 format")
+
+        fmt = formats[0]
+        if fmt.dwDefaultFrameInterval <= 0:
+            raise RuntimeError("PureThermal returned an invalid frame interval")
+
+        self._width = int(fmt.wWidth)
+        self._height = int(fmt.wHeight)
+        self._frame_rate = 1e7 / float(fmt.dwDefaultFrameInterval)
+
+        self._stream_ctrl = UVCStreamCtrl()
+        result = libuvc.uvc_get_stream_ctrl_format_size(
+            self._devh,
+            byref(self._stream_ctrl),
+            UVC_FRAME_FORMAT_Y16,
+            self._width,
+            self._height,
+            round(self._frame_rate),
+        )
+        check_result(result, "Y16 stream negotiation")
+
+    def _set_gain(self) -> None:
+        if _IS_WINDOWS:
+            cci = _windows_sdk()[0]
+            self._lep.sys.SetGainMode(getattr(cci.Sys.GainMode, self.gain.name))
+            self._lep.sys.RunFFCNormalization()
+            return
+
+        self.gain.set_gain(self._devh)  # also runs an FFC
+
+    def _set_ffc_mode(self) -> None:
+        if _IS_WINDOWS:
+            cci = _windows_sdk()[0]
+            shutter = self._lep.sys.GetFfcShutterModeObj()
+            shutter.shutterMode = getattr(cci.Sys.FfcShutterMode, self.ffc_mode.name)
+            self._lep.sys.SetFfcShutterModeObj(shutter)
+            return
+
+        self.ffc_mode.set_mode(self._devh)
+
+    def _set_emissivity(self) -> None:
+        value = round(self.emissivity * EMISSIVITY_SCALE)
+
+        if _IS_WINDOWS:
+            rad = self._lep.rad
+            params = rad.GetFluxLinearParams()
+            field = "sceneEmissivity" if hasattr(params, "sceneEmissivity") else "SceneEmissivity"
+            setattr(params, field, value)
+            rad.SetFluxLinearParams(params)
+            return
+
+        params = RadFluxLinearParams()
+        result = call_extension_unit(
+            self._devh, RAD_UNIT_ID, RAD_FLUX_LINEAR_CTRL, byref(params), sizeof(params)
+        )
+        check_result(result, "Reading radiometry parameters")
+
+        params.sceneEmissivity = value
+        result = set_extension_unit(
+            self._devh, RAD_UNIT_ID, RAD_FLUX_LINEAR_CTRL, byref(params), sizeof(params)
+        )
+        check_result(result, f"Setting emissivity to {self.emissivity}")

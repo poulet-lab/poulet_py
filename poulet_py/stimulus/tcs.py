@@ -4,7 +4,8 @@ try:
 
     from pydantic import Field
 
-    from poulet_py import BaseStimulus, TCSCommand
+    from poulet_py import BaseStimulus
+    from poulet_py.hardware import TCSCommand
 
 except ImportError as e:
     raise ImportError("""
