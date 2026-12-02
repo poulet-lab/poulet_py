@@ -25,9 +25,9 @@ Missing 'qst' module. Install options:
 
 class _PendingRequest(BaseModel):
     pattern: Pattern[bytes] = Field()
-    done: Event = Field(default_factory=Event)
+    _done: Event = PrivateAttr(default_factory=Event)
     timestamp: int = Field(default=0)
-    match: Match[bytes] | None = Field(default=None)
+    _match: Match[bytes] | None = PrivateAttr(default=None)
 
 
 class _TCSProtocol(Packetizer):
@@ -332,36 +332,30 @@ class TCS(BaseHardware):
         with self._pending_lock:
             for request in self._pending:
                 if match := request.pattern.search(line):
-                    request.match = match
+                    request._match = match
                     request.timestamp = timestamp
                     self._pending.remove(request)
-                    request.done.set()
+                    request._done.set()
                     return True
         return False
 
     def _handle_connection_lost(self, exc: BaseException | None) -> None:
         if exc is not None and self._is_open:
             LOGGER.error(f"{type(self).__name__} TCS serial connection lost: {exc}")
-            self._connection_error = exc
 
         # Wake everyone waiting for a response; they will see the error.
         with self._pending_lock:
             for request in self._pending:
-                request.done.set()
+                request._done.set()
             self._pending.clear()
 
     def _await_response(
         self, request: _PendingRequest, timeout: float | None
     ) -> tuple[int, Match[bytes]] | None:
-        request.done.wait(self.timeout if timeout is None else timeout)
+        request._done.wait(self.timeout if timeout is None else timeout)
 
-        if request.match is not None:
-            return request.timestamp, request.match
-
-        if self._connection_error is not None:
-            raise RuntimeError(
-                f"{type(self).__name__} TCS connection lost while waiting for a response"
-            ) from (self._connection_error)
+        if request._match is not None:
+            return request.timestamp, request._match
 
         LOGGER.warning(f"{type(self).__name__} Device response timed out")
         return None

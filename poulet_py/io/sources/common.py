@@ -68,9 +68,9 @@ class BaseSource(BaseModel, ABC):
     _is_open: bool = PrivateAttr(default=False)
 
     _lock: Lock = PrivateAttr(default_factory=Lock)
-    _source_buffer: ndarray = PrivateAttr()
-    _source_buffer_idx: int = PrivateAttr(default=0)
-    _source_buffer_needle: int = PrivateAttr(default=0)
+    _buffer: ndarray = PrivateAttr()
+    _buffer_idx: int = PrivateAttr(default=0)
+    _buffer_needle: int = PrivateAttr(default=0)
     _total_written: int = PrivateAttr(default=0)
     _last_published_written: int = PrivateAttr(default=0)
 
@@ -130,8 +130,8 @@ class BaseSource(BaseModel, ABC):
         if not self._external_bus:
             self.bus.open()
 
-        self._set_source_buffer()
         self._open()
+        self._set_buffer()
 
         self._fire_thread = Thread(
             target=self._fire_loop, daemon=True, name=f"{self.name}-fire-loop"
@@ -156,7 +156,7 @@ class BaseSource(BaseModel, ABC):
             self._publish_thread.join()
 
         self._close()
-        self._del_source_buffer()
+        self._del_buffer()
 
         if not self._external_bus:
             self.bus.close()
@@ -190,8 +190,8 @@ class BaseSource(BaseModel, ABC):
                 spec = self._get_sample_spec()
                 new_buffer = zeros(new_size, [("timestamp", "uint64"), *spec])
 
-                current = self._source_buffer_idx
-                needle = self._source_buffer_needle
+                current = self._buffer_idx
+                needle = self._buffer_needle
                 unread_count = current - needle
 
                 if unread_count > 0:
@@ -200,32 +200,32 @@ class BaseSource(BaseModel, ABC):
                     end_read = current % self.buffer_size
 
                     if start_read < end_read:
-                        new_buffer[:unread_count] = self._source_buffer[start_read:end_read]
+                        new_buffer[:unread_count] = self._buffer[start_read:end_read]
                     else:
                         split_read = self.buffer_size - start_read
-                        new_buffer[:split_read] = self._source_buffer[start_read:]
-                        new_buffer[split_read:unread_count] = self._source_buffer[:end_read]
+                        new_buffer[:split_read] = self._buffer[start_read:]
+                        new_buffer[split_read:unread_count] = self._buffer[:end_read]
 
-                self._source_buffer = new_buffer
+                self._buffer = new_buffer
                 self.buffer_size = new_size
-                self._source_buffer_needle = 0
-                self._source_buffer_idx = unread_count
+                self._buffer_needle = 0
+                self._buffer_idx = unread_count
 
-    def _set_source_buffer(self) -> None:
+    def _set_buffer(self) -> None:
         spec = self._get_sample_spec()
 
         self._buffer = zeros(self.buffer_size, dtype=[("timestamp", "uint64"), *spec])
         self._buffer_idx = 0
         self._buffer_needle = 0
 
-    def _del_source_buffer(self) -> None:
+    def _del_buffer(self) -> None:
         buffer = getattr(self, "_buffer", None)
         if buffer is None:
             return
 
         del self._buffer
-        self._source_buffer_idx = 0
-        self._source_buffer_needle = 0
+        self._buffer_idx = 0
+        self._buffer_needle = 0
 
     def _write_sample(
         self,
@@ -245,15 +245,15 @@ class BaseSource(BaseModel, ABC):
                     LOGGER.warning("Data integrity check failed for the written samples.")
 
         with self._lock:
-            idx = self._source_buffer_idx % self.buffer_size
+            idx = self._buffer_idx % self.buffer_size
 
             if isinstance(sample, dict):
                 for k, v in sample.items():
-                    self._source_buffer[idx][k] = v
+                    self._buffer[idx][k] = v
             else:
-                self._source_buffer[idx] = sample
+                self._buffer[idx] = sample
 
-            self._source_buffer_idx += 1
+            self._buffer_idx += 1
 
     def _write_samples(self, samples: ndarray) -> None:
         n = len(samples)
@@ -276,20 +276,20 @@ class BaseSource(BaseModel, ABC):
         self._ensure_buffer_size(n)
 
         with self._lock:
-            start = self._source_buffer_idx % self.buffer_size
+            start = self._buffer_idx % self.buffer_size
             end = start + n
 
             if end <= self.buffer_size:
-                self._source_buffer[start:end] = samples
+                self._buffer[start:end] = samples
             else:
                 split = self.buffer_size - start
                 remainder = (end % self.buffer_size) or self.buffer_size
 
-                self._source_buffer[start:] = samples[:split]
+                self._buffer[start:] = samples[:split]
                 if remainder > 0:
-                    self._source_buffer[:remainder] = samples[split:]
+                    self._buffer[:remainder] = samples[split:]
 
-            self._source_buffer_idx += n
+            self._buffer_idx += n
 
     def _supports(self) -> None:
         if self.fire_on == "all":
@@ -321,8 +321,8 @@ class BaseSource(BaseModel, ABC):
     def _get_new_chunk(self) -> ndarray | None:
         # TODO write in chunks
         with self._lock:
-            current = self._source_buffer_idx
-            last = self._source_buffer_needle
+            current = self._buffer_idx
+            last = self._buffer_needle
 
             if current == last:
                 return None
@@ -336,17 +336,17 @@ class BaseSource(BaseModel, ABC):
             end = current % self.buffer_size
 
             chunk = (
-                self._source_buffer[start:end]
+                self._buffer[start:end]
                 if start < end
                 else concatenate(
                     (
-                        self._source_buffer[start:],
-                        self._source_buffer[:end],
+                        self._buffer[start:],
+                        self._buffer[:end],
                     )
                 )
             )
 
-            self._source_buffer_needle = current
+            self._buffer_needle = current
 
             return chunk.copy()
 

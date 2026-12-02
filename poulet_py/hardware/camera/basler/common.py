@@ -199,7 +199,7 @@ class BaslerCamera(BaseHardware):
             del self._camera
 
     def _set_params(self) -> None:
-        self._camera.GevIEEE1588.Value = self.precise_time_protocol
+        # self._camera.GevIEEE1588.Value = self.precise_time_protocol
 
         self._set_resolution_offset()
         self._set_exposure_gain()
@@ -247,11 +247,15 @@ class BaslerCamera(BaseHardware):
         except Exception as e:
             LOGGER.warning(f"{type(self).__name__} Could not setup exposure limits: {e}")
 
-        auto_target = (self._camera.AutoTargetValue.Min + self._camera.AutoTargetValue.Max) // 2
-        self._camera.AutoTargetValue.Value = auto_target
-        self._camera.AutoFunctionAOISelector.Value = "AOI1"
-        self._camera.AutoFunctionAOIUsageIntensity.Value = True
-        self._camera.AutoFunctionProfile.Value = self.auto_function_profile.value
+        try:
+            auto_target = (self._camera.AutoTargetValue.Min + self._camera.AutoTargetValue.Max) // 2
+            self._camera.AutoTargetValue.Value = auto_target
+            self._camera.AutoFunctionAOISelector.Value = "AOI1"
+            self._camera.AutoFunctionAOIUsageIntensity.Value = True
+            self._camera.AutoFunctionProfile.Value = self.auto_function_profile.value
+        except Exception as e:
+            LOGGER.warning(f"{type(self).__name__} Could find auto target value: {e}")
+
         try:
             if self.trigger_source != TriggerSource.INTERNAL:
                 self._camera.ExposureMode.Value = "Timed"
@@ -302,8 +306,11 @@ class BaslerCamera(BaseHardware):
             TriggerType.FRAME_BURST_ACTIVE,
             TriggerType.FRAME_BURST_END,
         ):
-            self._camera.AcquisitionFrameRateEnable.Value = True
-            self._camera.AcquisitionFrameRateAbs.Value = self.fps
+            try:
+                self._camera.AcquisitionFrameRateEnable.Value = True
+                self._camera.AcquisitionFrameRateAbs.Value = self.fps
+            except Exception as e:
+                LOGGER.warning(f"{type(self).__name__} Could not setup fps: {e}")
 
     def _acquire_sample(self) -> tuple[int, ndarray] | None:
         if not self._capture_status():
