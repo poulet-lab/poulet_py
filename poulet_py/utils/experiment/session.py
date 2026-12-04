@@ -202,15 +202,16 @@ class Session(BaseModel):
 
         blocks = self._expand_trials()
 
-        with ProgressBar(
-            key_bindings=self._key_bindings, bottom_toolbar=self._generate_bottom_toolbar
-        ) as pb,  patch_stdout():
+        with (
+            ProgressBar(
+                key_bindings=self._key_bindings, bottom_toolbar=self._generate_bottom_toolbar
+            ) as pb,
+            patch_stdout(),
+        ):
             self._wait_not_started()
 
             for block, trials in pb(blocks, total=len(blocks), label="Blocks"):
-                for trial_idx, trial in pb(
-                    enumerate(trials), total=len(trials), label="Trials"
-                ):
+                for trial_idx, trial in pb(enumerate(trials), total=len(trials), label="Trials"):
                     current_trial = trial
 
                     if self._aborted.is_set():
@@ -241,9 +242,7 @@ class Session(BaseModel):
                     for s in self.sources:
                         if s.has_crashed:
                             # TODO gracefully close the rest
-                            raise RuntimeError(
-                                f"Source {s.name} has crashed, Stopping Experiment"
-                            )
+                            raise RuntimeError(f"Source {s.name} has crashed, Stopping Experiment")
                         s.fire(current_trial.stimuli)
 
                     for s in self.sources:
