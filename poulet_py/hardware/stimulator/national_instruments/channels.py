@@ -12,6 +12,7 @@ Missing 'nidaq' module. Install options:
 - Full:         pip install poulet_py[all]
 """) from e
 
+
 class _NIBaseChannel(BaseModel):
     name: str = Field(..., description="Unique name to assign to the channel for identification.")
 
