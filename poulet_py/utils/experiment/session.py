@@ -202,57 +202,55 @@ class Session(BaseModel):
 
         blocks = self._expand_trials()
 
-        with ProgressBar(
-            key_bindings=self._key_bindings, bottom_toolbar=self._generate_bottom_toolbar
-        ) as pb:
-            with patch_stdout():
-                self._wait_not_started()
+        with (
+            ProgressBar(
+                key_bindings=self._key_bindings, bottom_toolbar=self._generate_bottom_toolbar
+            ) as pb,
+            patch_stdout(),
+        ):
+            self._wait_not_started()
 
-                for block, trials in pb(blocks, total=len(blocks), label="Blocks"):
-                    for trial_idx, trial in pb(
-                        enumerate(trials), total=len(trials), label="Trials"
-                    ):
-                        current_trial = trial
+            for block, trials in pb(blocks, total=len(blocks), label="Blocks"):
+                for trial_idx, trial in pb(enumerate(trials), total=len(trials), label="Trials"):
+                    current_trial = trial
 
-                        if self._aborted.is_set():
-                            break
+                    if self._aborted.is_set():
+                        break
 
-                        if self.monitor:
-                            current_trial = self.monitor.check_trial(current_trial)
+                    if self.monitor:
+                        current_trial = self.monitor.check_trial(current_trial)
 
-                        if not current_trial:
+                    if not current_trial:
+                        continue
+
+                    if block.trigger and not block.trigger.wait():
+                        if block.trigger_policy == "skip":
+                            LOGGER.warning(
+                                f"Trigger failed for trial {current_trial.name} in block {block.name}, skipping trial."
+                            )
                             continue
 
-                        if block.trigger and not block.trigger.wait():
-                            if block.trigger_policy == "skip":
-                                LOGGER.warning(
-                                    f"Trigger failed for trial {current_trial.name} in block {block.name}, skipping trial."
-                                )
-                                continue
+                        raise RuntimeError(
+                            f"Trigger failed for trial {current_trial.name} in block {block.name}"
+                        )
 
-                            raise RuntimeError(
-                                f"Trigger failed for trial {current_trial.name} in block {block.name}"
-                            )
+                    current_trial.isi = self.get_isi(current_trial.isi or block.isi or self.isi)
 
-                        current_trial.isi = self.get_isi(current_trial.isi or block.isi or self.isi)
+                    trial_info = current_trial.model_dump(serialize_as_any=True)
+                    LOGGER.info("Trial %d: %s", trial_idx, trial_info)
 
-                        trial_info = current_trial.model_dump(exclude_unset=True, exclude_none=True)
-                        LOGGER.info("Trial %d: %s", trial_idx, trial_info)
+                    for s in self.sources:
+                        if s.has_crashed:
+                            # TODO gracefully close the rest
+                            raise RuntimeError(f"Source {s.name} has crashed, Stopping Experiment")
+                        s.fire(current_trial.stimuli)
 
-                        for s in self.sources:
-                            if s.has_crashed:
-                                # TODO gracefully close the rest
-                                raise RuntimeError(
-                                    f"Source {s.name} has crashed, Stopping Experiment"
-                                )
-                            s.fire(current_trial.stimuli)
+                    for s in self.sources:
+                        s.wait()
 
-                        for s in self.sources:
-                            s.wait()
-
-                        precise_sleep(current_trial.isi / 1000.0)
-                        self._monitor_control()
-                        self._wait_paused()
+                    precise_sleep(current_trial.isi / 1000.0)
+                    self._monitor_control()
+                    self._wait_paused()
 
     def _ensure_open(self) -> None:
         if not self._is_open:

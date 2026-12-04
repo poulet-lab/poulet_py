@@ -1,4 +1,5 @@
 try:
+    from time import monotonic_ns
     from typing import ClassVar, Literal
 
     from cv2 import (
@@ -20,7 +21,7 @@ try:
         VideoWriter_fourcc,
     )
     from cv2_enumerate_cameras import CameraInfo, enumerate_cameras
-    from numpy import isclose, log2, ndarray
+    from numpy import array, isclose, log2, ndarray, newaxis
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER
@@ -194,10 +195,12 @@ class GenericUSBCamera(BaseHardware):
     def _stop_capture(self) -> None:
         pass
 
-    def _acquire_sample(self) -> ndarray | None:
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
+        start = monotonic_ns()
         ret, frame = self._cap.retrieve()
+        end = monotonic_ns()
 
         if not ret:
             return
 
-        return frame
+        return array([(start + end) // 2]), frame[newaxis, ...]

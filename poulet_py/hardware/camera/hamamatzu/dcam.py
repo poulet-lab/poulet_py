@@ -1,9 +1,10 @@
 try:
     from ctypes import byref, c_double, c_int32
     from enum import Enum
-    from typing import Any, Literal
+    from time import monotonic_ns
+    from typing import Any, ClassVar, Literal
 
-    from numpy import ndarray
+    from numpy import array, ndarray, newaxis
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER
@@ -51,7 +52,7 @@ Missing 'camera' module. Install options:
 
 
 class DCAM(BaseHardware):
-    DTYPE_MAP: dict[DCAM_PIXELTYPE, str] = {
+    DTYPE_MAP: ClassVar[dict[DCAM_PIXELTYPE, str]] = {
         DCAM_PIXELTYPE.MONO16: "uint16",
         DCAM_PIXELTYPE.MONO8: "uint8",
     }
@@ -682,8 +683,15 @@ class DCAM(BaseHardware):
 
         return self._wait_start.eventhappened
 
-    def _acquire_sample(self) -> ndarray | None:
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         if not self._wait_event(DCAMWAIT_CAPEVENT.FRAMEREADY, self._timeout):
             return
 
-        return self._device.hdcam.dcambuf_copyframe()
+        start = monotonic_ns()
+        frame = self._device.hdcam.dcambuf_copyframe()
+        end = monotonic_ns()
+
+        if frame is None:
+            return
+
+        return array([(start + end) // 2]), frame[newaxis, ...]
