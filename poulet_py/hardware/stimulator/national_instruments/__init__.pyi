@@ -1,29 +1,18 @@
 # ruff: noqa TID252
-from .nidaq import (
+from .channels import (
     NIAnalogInputChannel,
-    NIAnalogInputTask,
     NIAnalogOutputChannel,
-    NIAnalogOutputTask,
-    NIBaseChannel,
-    NIBaseTask,
-    NIClockHandle,
-    NIClockTask,
-    NIDaQ,
     NIDigitalInputChannel,
-    NIDigitalInputTask,
     NIDigitalOutputChannel,
-    NIDigitalOutputTask,
 )
+from .nidaq import NIDaQ
+from .tasks import NIAnalogInputTask, NIAnalogOutputTask, NIDigitalInputTask, NIDigitalOutputTask
 
 __all__ = [
     "NIAnalogInputChannel",
     "NIAnalogInputTask",
     "NIAnalogOutputChannel",
     "NIAnalogOutputTask",
-    "NIBaseChannel",
-    "NIBaseTask",
-    "NIClockHandle",
-    "NIClockTask",
     "NIDaQ",
     "NIDigitalInputChannel",
     "NIDigitalInputTask",

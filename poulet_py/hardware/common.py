@@ -33,7 +33,8 @@ class BaseHardware(BaseModel, ABC):
     _acquisition_thread: Thread = PrivateAttr()
     _stop_acquisition_event: Event = PrivateAttr(default_factory=Event)
     _acquisition_condition: Condition = PrivateAttr(default_factory=Condition)
-    _wake_at: int = PrivateAttr(1)  # consumer sets this before waiting
+    _wake_at: int = PrivateAttr(1)
+    _error: Exception | None = PrivateAttr(None)
 
     @abstractmethod
     def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]: ...
@@ -93,8 +94,8 @@ class BaseHardware(BaseModel, ABC):
 
         try:
             if self.acquisition_type == AcquisitionType.CONTINUOUS:
-                self._stop_capture()
                 self._stop_acquisition_thread()
+                self._stop_capture()
         finally:
             self._close()
             self._release_buffer()
@@ -129,6 +130,7 @@ class BaseHardware(BaseModel, ABC):
 
     def read_many_sample(self, data: ndarray, n: int = -1, timeout: float = -1) -> int:
         self._ensure_open()
+
         deadline = monotonic_ns() + int(timeout * 1e9) if timeout >= 0 else None
 
         if self.acquisition_type == AcquisitionType.FINITE:
@@ -193,6 +195,8 @@ class BaseHardware(BaseModel, ABC):
 
     def _ensure_open(self) -> None:
         if not self._is_open:
+            if self._error is not None:
+                raise RuntimeError(f"{type(self).__name__} Connection crashed") from self._error
             raise RuntimeError(f"{type(self).__name__} connection is not open. Call open() first.")
 
     def _set_buffer(self) -> None:
@@ -259,13 +263,12 @@ class BaseHardware(BaseModel, ABC):
         try:
             while not self._stop_acquisition_event.is_set():
                 item = self._acquire_sample()
-                if item is None:
-                    continue
-
-                self._sample_to_buffer(item[1], item[0])
+                if item is not None:
+                    self._sample_to_buffer(item[1], item[0])
 
         except Exception as e:
             LOGGER.exception(e)
+            self._error = e
             self._is_open = False
             with self._acquisition_condition:
                 self._acquisition_condition.notify_all()
