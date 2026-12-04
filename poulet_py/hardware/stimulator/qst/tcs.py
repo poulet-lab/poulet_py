@@ -1,12 +1,12 @@
 try:
     from collections.abc import Callable
-    from queue import Empty, Full, SimpleQueue
+    from queue import Empty, SimpleQueue
     from re import Match, Pattern
     from re import compile as regex_compile
     from threading import Event, Lock, RLock, Thread
     from time import monotonic_ns
 
-    from numpy import array, ndarray
+    from numpy import array, ndarray, newaxis
     from pydantic import BaseModel, Field, PrivateAttr
     from serial import Serial
     from serial.threaded import Packetizer, ReaderThread
@@ -34,7 +34,9 @@ class _TCSProtocol(Packetizer):
     TERMINATOR = b"\n"
 
     def __init__(
-        self, on_line: Callable[[bytes, int], None], on_lost: Callable[[BaseException | None], None]
+        self,
+        on_line: Callable[[bytes, int], None],
+        on_lost: Callable[[BaseException | None], None],
     ) -> None:
         super().__init__()
         self._on_line = on_line
@@ -57,7 +59,9 @@ def _new_set_event() -> Event:
 class TCS(BaseHardware):
     _N_VALUES = 5
     _RESET_SETTLE_S = 2.0
-    _FLOAT_RE = regex_compile(rb"[+-]?\d+\.\d+")
+    _FLOAT_RE = regex_compile(
+        rb"[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?"
+    )
     _INFO_RE = regex_compile(rb"(Firmware:\s+.*)")
     _BATTERY_RE = regex_compile(rb"(?P<voltage>\d+\.\d+)v\s+(?P<percent>\d+)%")
     _CALIBRATION_RE = regex_compile(rb"N(\d{3})")
@@ -71,10 +75,14 @@ class TCS(BaseHardware):
         default=40.0, description="Maximum allowed temperature in °C"
     )
     beep: bool = Field(
-        default=False, description="Whether to enable audible beeps during stimulus presentation"
+        default=False,
+        description="Whether to enable audible beeps during stimulus presentation",
     )
     trigger_out_channel: int = Field(
-        default=255, ge=1, le=255, description="Output channel for trigger signals (0-255)"
+        default=255,
+        ge=1,
+        le=255,
+        description="Output channel for trigger signals (0-255)",
     )
     timeout: float = Field(default=2.0, description="Timeout for read operations in seconds")
 
@@ -204,10 +212,7 @@ class TCS(BaseHardware):
 
         Returns True when done, False on timeout. Raises RuntimeError if the stimulus failed.
         """
-        if not self._stimulate_done.wait(timeout):
-            return False
-
-        return True
+        return self._stimulate_done.wait(timeout)
 
     def calibration(self, timeout: float = 30.0) -> float:
         """Run automatic calibration and return the neutral temperature in °C."""
@@ -217,7 +222,9 @@ class TCS(BaseHardware):
             )
 
         result = self.execute_command(
-            TCSCommand.AUTOMATIC_CALIBRATION, expected_pattern=self._CALIBRATION_RE, timeout=timeout
+            TCSCommand.AUTOMATIC_CALIBRATION,
+            expected_pattern=self._CALIBRATION_RE,
+            timeout=timeout,
         )
         if result is None:
             raise RuntimeError(
@@ -249,7 +256,9 @@ class TCS(BaseHardware):
         self._stop_stimulate_thread()
         self._close_serial()
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(
+        self,
+    ) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
         return [("data", "float64", (self._N_VALUES,))]
 
     def _start_capture(self) -> None:
@@ -259,9 +268,11 @@ class TCS(BaseHardware):
     def _stop_capture(self) -> None:
         self._capturing.clear()
 
-    def _acquire_sample(self) -> tuple[int, ndarray] | None:
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         try:
-            return self._capture_queue.get(timeout=self.timeout)
+            ts, sample = self._capture_queue.get(timeout=self.timeout)
+            print(sample)
+            return array([ts]), sample[newaxis, ...]
         except Empty:
             return None
 
@@ -279,7 +290,8 @@ class TCS(BaseHardware):
             raise RuntimeError(f"{type(self).__name__} Serial initialization failed") from e
 
         reader = ReaderThread(
-            self._serial, lambda: _TCSProtocol(self._handle_line, self._handle_connection_lost)
+            self._serial,
+            lambda: _TCSProtocol(self._handle_line, self._handle_connection_lost),
         )
         reader.name = "TCS Reader Thread"
         reader.start()
@@ -302,7 +314,9 @@ class TCS(BaseHardware):
 
         if written != len(command):
             LOGGER.warning(
-                f"{type(self).__name__} Partial write: %s/%s bytes", written, len(command)
+                f"{type(self).__name__} Partial write: %s/%s bytes",
+                written,
+                len(command),
             )
 
     def _apply_settings(self) -> None:
@@ -312,7 +326,6 @@ class TCS(BaseHardware):
     def _handle_line(self, line: bytes, timestamp: int) -> None:
         if self._pending and self._dispatch_response(line, timestamp):
             return
-
         values = self._FLOAT_RE.findall(line)
         if len(values) != self._N_VALUES:
             LOGGER.debug(f"{type(self).__name__} Ignoring unrecognised line:{line}")
@@ -321,17 +334,14 @@ class TCS(BaseHardware):
         if not self._capturing.is_set():
             return
 
-        try:
-            self._capture_queue.put_nowait((timestamp, array([float(v) for v in values])))
-        except Full:
-            if not self._capture_overflow:  # warn once per capture, not at 100 Hz
-                self._capture_overflow = True
-                LOGGER.warning(f"{type(self).__name__} TCS capture queue full, dropping samples")
+        self._capture_queue.put_nowait((timestamp, array([float(v) for v in values])))
 
     def _dispatch_response(self, line: bytes, timestamp: int) -> bool:
         with self._pending_lock:
             for request in self._pending:
+                print(request)
                 if match := request.pattern.search(line):
+                    print(match)
                     request._match = match
                     request.timestamp = timestamp
                     self._pending.remove(request)

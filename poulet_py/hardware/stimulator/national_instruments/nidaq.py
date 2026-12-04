@@ -6,7 +6,7 @@ try:
     from nidaqmx.constants import WAIT_INFINITELY, Edge
     from nidaqmx.system import System
     from nidaqmx.system.system import DeviceCollection
-    from numpy import ndarray, zeros
+    from numpy import arange, mean, ndarray, zeros
     from pydantic import Field, PrivateAttr, model_validator
 
     from poulet_py import (
@@ -40,10 +40,6 @@ Missing 'nidaq' module. Install options:
 class NIDaQ(BaseHardware):
     device: str = Field(..., description='The device name (e.g., "Dev1") used by all tasks.')
     rate: float = Field(..., description="The sampling rate in Hz.")
-    samps_per_chan: int = Field(
-        ...,
-        description="Number of samples per channel. On continuous sampling defines the buffer size",
-    )
     tasks: Sequence[_NIChannelTask] = Field(...)
     clock_line: int | tuple[int, int] | None = Field(default=None)
     active_edge: Edge = Field(
@@ -58,9 +54,9 @@ class NIDaQ(BaseHardware):
     _write_clock_task: _NIClockTask = PrivateAttr()
     _write_tasks: list[_NIOutputTask] = PrivateAttr(default_factory=list)
 
-    _capacity: int = PrivateAttr(default=0)
     _capturing: bool = PrivateAttr(default=False)
     _internal_buffer: ndarray = PrivateAttr()
+    _ts_buffer: ndarray = PrivateAttr()
 
     @staticmethod
     def get_available_devices() -> Sequence[DeviceCollection]:
@@ -93,15 +89,15 @@ class NIDaQ(BaseHardware):
         self._ensure_open()
 
         for task in self._write_tasks:
-            if isinstance(task, NIDigitalOutputTask) and isinstance(
-                stimulus, (NIDigitalBaseStimulus, NIDigitalCompositeStimulus)
+            if (
+                isinstance(task, NIDigitalOutputTask)
+                and isinstance(stimulus, (NIDigitalBaseStimulus, NIDigitalCompositeStimulus))
+            ) or (
+                isinstance(task, NIAnalogOutputTask)
+                and isinstance(stimulus, (NIAnalogBaseStimulus, NIAnalogCompositeStimulus))
             ):
                 task._write(stimulus.build(task._clock.rate))
 
-            elif isinstance(task, NIAnalogOutputTask) and isinstance(
-                stimulus, (NIAnalogBaseStimulus, NIAnalogCompositeStimulus)
-            ):
-                task._write(stimulus.build(task._clock.rate))
             task._start()
 
         self._write_clock_task._start()
@@ -126,7 +122,7 @@ class NIDaQ(BaseHardware):
             line=read_line,
             rate=self.rate,
             active_edge=self.active_edge,
-            samps_per_chan=self.samps_per_chan,
+            samps_per_chan=self.buffer_size,
             acquisition_type=self.acquisition_type,
         )
         self._read_clock_task._device = self.device
@@ -135,15 +131,16 @@ class NIDaQ(BaseHardware):
             line=write_line,
             rate=self.rate,
             active_edge=self.active_edge,
-            samps_per_chan=self.samps_per_chan,
+            samps_per_chan=self.buffer_size,
             acquisition_type=self.acquisition_type,
         )
         self._write_clock_task._device = self.device
 
     def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
-        return [(t.name, t.DTYPE, (t.n_channels,)) for t in self._read_tasks]
+        return [("data", [(t.name, t.DTYPE, (t.n_channels,)) for t in self._read_tasks])]
 
     def _open(self) -> None:
+        self._set_internal_buffer()
         self._read_clock_task._open()
         self._write_clock_task._open()
 
@@ -156,6 +153,7 @@ class NIDaQ(BaseHardware):
 
         self._read_clock_task._close()
         self._write_clock_task._close()
+        self._release_internal_buffer()
 
     def _start_capture(self) -> None:
         if self._capturing:
@@ -175,14 +173,28 @@ class NIDaQ(BaseHardware):
 
         self._capturing = False
 
-    def _acquire_sample(self) -> tuple[int, ndarray] | None:
-        ts = monotonic_ns()
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
+        ts = []
         got = 0
         for task in self._read_tasks:
             got = task._read(self._internal_buffer)
+            ts.append(monotonic_ns())
 
-        return ts, self._internal_buffer[:got]
+        timestamp = self._ts_buffer[:got] - self._ts_buffer[got - 1] + mean(ts)
+        return timestamp, self._internal_buffer[:got]
 
     def _set_internal_buffer(self) -> None:
         spec = self._get_sample_spec()
-        self._internal_buffer = zeros(self.samps_per_chan, dtype=[*spec])
+        self._internal_buffer = zeros(self.buffer_size, dtype=spec[0][1])
+
+        _ts = 1e9 / self.rate
+        self._ts_buffer = arange(self.buffer_size) * _ts
+
+    def _release_internal_buffer(self) -> None:
+        buffer = getattr(self, "_internal_buffer", None)
+        if buffer is not None:
+            del self._internal_buffer
+
+        buffer = getattr(self, "_ts_buffer", None)
+        if buffer is not None:
+            del self._ts_buffer

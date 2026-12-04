@@ -4,7 +4,7 @@ try:
     from time import monotonic_ns
     from typing import Any, ClassVar, Literal
 
-    from numpy import ndarray
+    from numpy import array, ndarray, newaxis
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER
@@ -683,7 +683,7 @@ class DCAM(BaseHardware):
 
         return self._wait_start.eventhappened
 
-    def _acquire_sample(self) -> tuple[int, ndarray] | None:
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         if not self._wait_event(DCAMWAIT_CAPEVENT.FRAMEREADY, self._timeout):
             return
 
@@ -694,4 +694,4 @@ class DCAM(BaseHardware):
         if frame is None:
             return
 
-        return (start + end) // 2, frame
+        return array([(start + end) // 2]), frame[newaxis, ...]

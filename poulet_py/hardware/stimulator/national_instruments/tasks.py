@@ -17,7 +17,7 @@ try:
     from nidaqmx.stream_writers import AnalogMultiChannelWriter, DigitalMultiChannelWriter
     from nidaqmx.stream_writers._channel_writer_base import ChannelWriterBase
     from nidaqmx.utils import flatten_channel_string
-    from numpy import ndarray, zeros
+    from numpy import ascontiguousarray, ndarray, zeros
     from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
     from poulet_py import AcquisitionType
@@ -44,7 +44,7 @@ class _NIBaseTask(BaseModel, ABC):
     name: str = Field(default="", description="A descriptive name for the task.")
 
     _device: str = PrivateAttr()
-    _task: Task | None = PrivateAttr(default_factory=None)
+    _task: Task | None = PrivateAttr(default=None)
     _has_started: bool = PrivateAttr(default=False)
 
     @property
@@ -196,6 +196,10 @@ class _NIInputTask(_NIChannelTask):
         )
         self._raw = zeros((self.n_channels, self._capacity), dtype=self.DTYPE)
 
+    @property
+    def available_samples(self) -> int:
+        return self._reader._in_stream.avail_samp_per_chan
+
     @abstractmethod
     def _read(
         self, dest: ndarray, n: int = READ_ALL_AVAILABLE, timeout: float = WAIT_INFINITELY
@@ -232,10 +236,15 @@ class NIAnalogInputTask(_NIInputTask, ABC):
     def _read(
         self, dest: ndarray, n: int = READ_ALL_AVAILABLE, timeout: float = WAIT_INFINITELY
     ) -> int:
-        got = self._reader.read_many_sample(
-            self._raw, number_of_samples_per_channel=n, timeout=timeout
-        )
-        dest[self.name][:got] = self._raw[:, :got].T
+        if n == READ_ALL_AVAILABLE:
+            n = self.available_samples
+
+        if n == 0:
+            return 0
+
+        r = ascontiguousarray(self._raw[:, :n])
+        got = self._reader.read_many_sample(r, number_of_samples_per_channel=n, timeout=timeout)
+        dest[self.name][:got] = r[:, :got].T
         return got
 
 
@@ -269,10 +278,17 @@ class NIDigitalInputTask(_NIInputTask):
     def _read(
         self, dest: ndarray, n: int = READ_ALL_AVAILABLE, timeout: float = WAIT_INFINITELY
     ) -> int:
+        if n == READ_ALL_AVAILABLE:
+            n = self.available_samples
+
+        if n == 0:
+            return 0
+
+        r = ascontiguousarray(self._raw[:, :n])
         got = self._reader.read_many_sample_port_uint32(
-            self._raw, number_of_samples_per_channel=n, timeout=timeout
+            r, number_of_samples_per_channel=n, timeout=timeout
         )
-        dest[self.name][:got] = self._raw[:, :got].T
+        dest[self.name][:got] = r[:, :got].T
         return got
 
 

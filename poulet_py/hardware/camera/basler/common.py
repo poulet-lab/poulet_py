@@ -3,7 +3,7 @@ try:
     from time import monotonic_ns
     from typing import Any, Literal
 
-    from numpy import ndarray
+    from numpy import array, ndarray, newaxis
     from pydantic import Field, PrivateAttr
     from pypylon.pylon import (
         GrabStrategy_OneByOne,
@@ -312,7 +312,7 @@ class BaslerCamera(BaseHardware):
             except Exception as e:
                 LOGGER.warning(f"{type(self).__name__} Could not setup fps: {e}")
 
-    def _acquire_sample(self) -> tuple[int, ndarray] | None:
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         if not self._capture_status():
             return None
 
@@ -330,5 +330,4 @@ class BaslerCamera(BaseHardware):
 
         if sample is None:
             return
-
-        return (start + end) // 2, sample
+        return array([(start + end) // 2]), sample[newaxis, ...]

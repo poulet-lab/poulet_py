@@ -17,7 +17,7 @@ try:
     from time import monotonic_ns
     from typing import Any
 
-    from numpy import fromiter, ndarray
+    from numpy import array, fromiter, ndarray, newaxis
     from numpy.ctypeslib import as_array
     from pydantic import Field, PrivateAttr
 
@@ -253,7 +253,7 @@ class Lepton(BaseHardware):
         else:
             libuvc.uvc_stop_streaming(self._devh)
 
-    def _acquire_sample(self) -> tuple[int, ndarray] | None:
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         if self._direct:
             # Continuous: the capture callback pushes frames (with an accurate timestamp)
             # straight into the buffer, so this thread only has to idle until stopped.
@@ -271,7 +271,7 @@ class Lepton(BaseHardware):
         if self._frame is None:
             return
 
-        return (start + end) // 2, self._frame
+        return array([(start + end) // 2]), self._frame[newaxis, ...]
 
     def _on_raw_frame(self, raw: ndarray, timestamp: int) -> None:
         if self._direct:

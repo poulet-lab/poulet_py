@@ -52,7 +52,7 @@ class BaseHardware(BaseModel, ABC):
     def _stop_capture(self) -> None: ...
 
     @abstractmethod
-    def _acquire_sample(self) -> tuple[int, ndarray] | None: ...
+    def _acquire_samples(self) -> tuple[ndarray, ndarray] | None: ...
 
     def stimulate(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
         "optional if hardware can stimulate"
@@ -106,7 +106,7 @@ class BaseHardware(BaseModel, ABC):
         if self.acquisition_type == AcquisitionType.FINITE:
             self._start_capture()
             try:
-                item = self._acquire_sample()
+                item = self._acquire_samples()
             finally:
                 self._stop_capture()
 
@@ -144,7 +144,7 @@ class BaseHardware(BaseModel, ABC):
             self._start_capture()
             try:
                 while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
-                    item = self._acquire_sample()
+                    item = self._acquire_samples()
                     if item is None:
                         break
 
@@ -218,17 +218,29 @@ class BaseHardware(BaseModel, ABC):
         self._buffer_idx = 0
         self._buffer_needle = 0
 
-    def _sample_to_buffer(self, sample: ndarray, timestamp: int) -> None:
+    def _samples_to_buffer(self, samples: ndarray, timestamp: ndarray) -> None:
+        n = samples.shape[0]
+
         with self._acquisition_condition:
-            idx = self._buffer_idx % self.buffer_size
-            if self._buffer[idx - 1]["timestamp"] == timestamp:
-                return
+            start = self._buffer_idx % self.buffer_size
+            end = start + n
 
-            rec = self._buffer[idx]
-            rec["timestamp"] = timestamp
-            rec["data"] = sample
+            if end <= self.buffer_size:
+                self._buffer[start:end]["data"] = samples
+                self._buffer[start:end]["timestamp"] = timestamp
 
-            self._buffer_idx += 1
+            else:
+                split = self.buffer_size - start
+                remainder = (end % self.buffer_size) or self.buffer_size
+
+                self._buffer[start:]["data"] = samples[:split]
+                self._buffer[start:]["timestamp"] = timestamp[:split]
+                if remainder > 0:
+                    self._buffer[:remainder]["data"] = samples[split:]
+                    self._buffer[:remainder]["timestamp"] = timestamp[split:]
+
+            self._buffer_idx += n
+            # TODO
             if self._buffer_idx - self._buffer_needle >= self._wake_at:
                 self._acquisition_condition.notify()
 
@@ -262,9 +274,9 @@ class BaseHardware(BaseModel, ABC):
     def _acquisition_thread_func(self) -> None:
         try:
             while not self._stop_acquisition_event.is_set():
-                item = self._acquire_sample()
-                if item is not None:
-                    self._sample_to_buffer(item[1], item[0])
+                samples = self._acquire_samples()
+                if samples is not None:
+                    self._samples_to_buffer(samples[1], samples[0])
 
         except Exception as e:
             LOGGER.exception(e)
