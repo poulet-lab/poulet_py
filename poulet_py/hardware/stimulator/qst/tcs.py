@@ -34,16 +34,14 @@ class _TCSProtocol(Packetizer):
     TERMINATOR = b"\n"
 
     def __init__(
-        self,
-        on_line: Callable[[bytes, int], None],
-        on_lost: Callable[[BaseException | None], None],
+        self, on_line: Callable[[bytes, int], None], on_lost: Callable[[BaseException | None], None]
     ) -> None:
         super().__init__()
         self._on_line = on_line
         self._on_lost = on_lost
 
     def handle_packet(self, packet: bytes) -> None:
-        self._on_line(bytes(packet), monotonic_ns())
+        self._on_line(packet, monotonic_ns())
 
     def connection_lost(self, exc: BaseException | None) -> None:
         self.transport = None
@@ -97,18 +95,17 @@ class TCS(BaseHardware):
     _capture_queue: SimpleQueue[tuple[int, ndarray]] = PrivateAttr(default_factory=SimpleQueue)
 
     _stimulus: TCSStimulus = PrivateAttr()
-    _stimulate_lock: Lock = PrivateAttr(default_factory=Lock)
-    _stimulate_done: Event = PrivateAttr(default_factory=_new_set_event)
-    _stimulate_start: Event = PrivateAttr(default_factory=Event)
-    _stimulate_stop: Event = PrivateAttr(default_factory=Event)
-    _stimulate_thread: Thread = PrivateAttr()
+    _stimulus_done: Event = PrivateAttr(default_factory=_new_set_event)
+    _stimulus_start: Event = PrivateAttr(default_factory=Event)
+    _stimulus_stop: Event = PrivateAttr(default_factory=Event)
+    _stimulus_thread: Thread = PrivateAttr()
+    _stimulus_thread_error: Exception | None = PrivateAttr(default=None)
 
     @property
     def stimulus_running(self) -> bool:
-        return not self._stimulate_done.is_set()
+        return not self._stimulus_done.is_set()
 
     def info(self) -> str:
-        """Return firmware version, probe ID and probe type."""
         result = self.execute_command(TCSCommand.READ_INFO, expected_pattern=self._INFO_RE)
         if result is None:
             raise RuntimeError(f"{type(self).__name__} Device info request timed out")
@@ -116,16 +113,12 @@ class TCS(BaseHardware):
         return result[1].group(1).decode(errors="replace").replace("\r", "\n").strip()
 
     def battery_info(self) -> dict[str, int | float]:
-        """Return ``{'voltage': float (V), 'percentage': int}``."""
         result = self.execute_command(TCSCommand.READ_BATTERY, expected_pattern=self._BATTERY_RE)
         if result is None:
             raise RuntimeError(f"{type(self).__name__} No response from device")
 
         match = result[1]
-        return {
-            "voltage": float(match.group("voltage")),
-            "percentage": int(match.group("percent")),
-        }
+        return {"voltage": float(match.group("voltage")), "percentage": int(match.group("percent"))}
 
     def execute_command(
         self,
@@ -134,31 +127,6 @@ class TCS(BaseHardware):
         expected_pattern: Pattern[bytes] | None = None,
         timeout: float | None = None,
     ) -> tuple[int, Match[bytes]] | None:
-        """
-        Execute a TCS command and optionally wait for a response.
-
-        Parameters
-        ----------
-        command : TCSCommand
-            Command to execute.
-        *args : int
-            Arguments to format into the command.
-        expected_pattern : Pattern[bytes] | None
-            If given, block until a (non-sample) line matching it arrives.
-        timeout : float | None
-            Seconds to wait for the response. None uses ``response_timeout``.
-
-        Returns
-        -------
-        tuple[int, Match[bytes]] | None
-            ``(arrival_timestamp_ns, match)``, or None if no pattern was expected or the
-            response timed out.
-
-        Raises
-        ------
-        RuntimeError
-            If the connection is not open or is lost while waiting.
-        """
         self._ensure_open()
         payload = command.format(*args)
 
@@ -180,51 +148,32 @@ class TCS(BaseHardware):
                         self._pending.remove(request)
 
     def stimulate(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
-        """
-        Start a thermal stimulation protocol in the background.
-
-        Raises
-        ------
-        RuntimeError
-            If not open or a stimulus is already running.
-        TypeError, ValueError
-            If the stimulus is invalid or exceeds ``maximum_temperature``.
-        """
         self._ensure_open()
         stim = self._validate_stimulus(stimulus)
         if not stim:
             return
 
-        with self._stimulate_lock:
-            if self.stimulus_running:
-                raise RuntimeError(f"{type(self).__name__} Trigger already running")
+        if self.stimulus_running:
+            raise RuntimeError(f"{type(self).__name__} Trigger already running")
 
-            self._stimulus = stim
-            self._stimulate_done.clear()
-            self._stimulate_start.set()
+        self._stimulus = stim
+        self._stimulus_done.clear()
+        self._stimulus_start.set()
 
         if wait:
             self.stimulate_wait()
 
     def stimulate_wait(self, timeout: float | None = None) -> bool:
-        """
-        Block until the running stimulus finishes.
-
-        Returns True when done, False on timeout. Raises RuntimeError if the stimulus failed.
-        """
-        return self._stimulate_done.wait(timeout)
+        return self._stimulus_done.wait(timeout)
 
     def calibration(self, timeout: float = 30.0) -> float:
-        """Run automatic calibration and return the neutral temperature in °C."""
         if self.stimulus_running:
             raise RuntimeError(
                 f"{type(self).__name__} Cannot calibrate while a stimulus is running"
             )
 
         result = self.execute_command(
-            TCSCommand.AUTOMATIC_CALIBRATION,
-            expected_pattern=self._CALIBRATION_RE,
-            timeout=timeout,
+            TCSCommand.AUTOMATIC_CALIBRATION, expected_pattern=self._CALIBRATION_RE, timeout=timeout
         )
         if result is None:
             raise RuntimeError(
@@ -234,7 +183,6 @@ class TCS(BaseHardware):
         return int(result[1].group(1)) / 10.0
 
     def reset(self) -> None:
-        """Reset the device and re-apply the settings the reset wipes."""
         self._ensure_open()
         if self.stimulus_running:
             raise RuntimeError(f"{type(self).__name__} Cannot reset while a stimulus is running")
@@ -245,20 +193,18 @@ class TCS(BaseHardware):
         LOGGER.info(f"{type(self).__name__} Reset successfully")
 
     def _open(self) -> None:
-        self._stimulate_stop.clear()
-        self._stimulate_done.set()
+        self._stimulus_stop.clear()
+        self._stimulus_done.set()
 
         self._open_serial()
-        self._start_stimulate_thread()
+        self._start_stimulus_thread()
         self._apply_settings()
 
     def _close(self) -> None:
-        self._stop_stimulate_thread()
+        self._stop_stimulus_thread()
         self._close_serial()
 
-    def _get_sample_spec(
-        self,
-    ) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
         return [("data", "float64", (self._N_VALUES,))]
 
     def _start_capture(self) -> None:
@@ -271,7 +217,6 @@ class TCS(BaseHardware):
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         try:
             ts, sample = self._capture_queue.get(timeout=self.timeout)
-            print(sample)
             return array([ts]), sample[newaxis, ...]
         except Empty:
             return None
@@ -314,9 +259,7 @@ class TCS(BaseHardware):
 
         if written != len(command):
             LOGGER.warning(
-                f"{type(self).__name__} Partial write: %s/%s bytes",
-                written,
-                len(command),
+                f"{type(self).__name__} Partial write: %s/%s bytes", written, len(command)
             )
 
     def _apply_settings(self) -> None:
@@ -390,15 +333,15 @@ class TCS(BaseHardware):
 
     def _sleep(self, seconds: float) -> bool:
         if seconds <= 0:
-            return not self._stimulate_stop.is_set()
+            return not self._stimulus_stop.is_set()
 
         deadline = monotonic_ns() + int(seconds * 1e9)
         coarse = seconds - 0.002
-        if coarse > 0 and self._stimulate_stop.wait(coarse):
+        if coarse > 0 and self._stimulus_stop.wait(coarse):
             return False
 
         precise_sleep(max(0.0, (deadline - monotonic_ns()) / 1e9))
-        return not self._stimulate_stop.is_set()
+        return not self._stimulus_stop.is_set()
 
     def _run_stimulus(self, stimulus: TCSStimulus) -> None:
         with self._cmd_lock:
@@ -423,45 +366,46 @@ class TCS(BaseHardware):
         elapsed_ms = (monotonic_ns() - started) / 1_000_000
         self._sleep((stimulus.duration + stimulus.post_delay - elapsed_ms) / 1000.0)
 
-    def _start_stimulate_thread(self) -> None:
-        self._stimulate_start.clear()
-        self._stimulate_thread = Thread(
-            target=self._stimulate_thread_func, daemon=True, name="TCS Trigger Thread"
+    def _start_stimulus_thread(self) -> None:
+        self._stimulus_start.clear()
+        self._stimulus_thread = Thread(
+            target=self._stimulus_thread_func, daemon=True, name="TCS Trigger Thread"
         )
-        self._stimulate_thread.start()
+        self._stimulus_thread.start()
 
-    def _stop_stimulate_thread(self) -> None:
-        thread = getattr(self, "_stimulate_thread", None)
+    def _stop_stimulus_thread(self) -> None:
+        thread = getattr(self, "_stimulus_thread", None)
         if thread is None:
             return
 
-        self._stimulate_stop.set()
-        self._stimulate_start.set()
+        self._stimulus_stop.set()
+        self._stimulus_start.set()
 
         if self.stimulus_running:
             self._write(TCSCommand.HALT_STIMULATION.format())
 
-        self._stimulate_thread.join()
-        if self._stimulate_thread.is_alive():
+        self._stimulus_thread.join()
+        if self._stimulus_thread.is_alive():
             LOGGER.warning(f"{type(self).__name__} Trigger thread did not stop gracefully")
-            del self._stimulate_thread
+            del self._stimulus_thread
 
-        self._stimulate_stop.clear()
-        self._stimulate_done.set()
+        self._stimulus_stop.clear()
+        self._stimulus_done.set()
 
-    def _stimulate_thread_func(self) -> None:
+    def _stimulus_thread_func(self) -> None:
         while True:
-            self._stimulate_start.wait()
-            self._stimulate_start.clear()
+            self._stimulus_start.wait()
+            self._stimulus_start.clear()
 
-            if self._stimulate_stop.is_set():
+            if self._stimulus_stop.is_set():
                 break
+
             try:
                 self._run_stimulus(self._stimulus)
             except Exception as e:
-                if not self._stimulate_stop.is_set():
+                if not self._stimulus_stop.is_set():
                     LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
-                    LOGGER.exception(e)
+                    self._stimulus_thread_error = e
                     self._write(TCSCommand.HALT_STIMULATION.format())
             finally:
-                self._stimulate_done.set()
+                self._stimulus_done.set()
