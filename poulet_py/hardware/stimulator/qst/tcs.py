@@ -85,9 +85,7 @@ class TCS(BaseHardware):
         le=255,
         description="Output channel for trigger signals (0-255)",
     )
-    timeout: float = Field(
-        default=2.0, description="Timeout for read operations in seconds"
-    )
+    timeout: float = Field(default=2.0, description="Timeout for read operations in seconds")
     init: Literal["reset", "calibration", "all"] | None = Field(default=None)
 
     _serial: Serial = PrivateAttr(default_factory=Serial)
@@ -98,9 +96,7 @@ class TCS(BaseHardware):
     _pending: list[_PendingRequest] = PrivateAttr(default_factory=list)
 
     _capturing: Event = PrivateAttr(default_factory=Event)
-    _capture_queue: SimpleQueue[tuple[int, ndarray]] = PrivateAttr(
-        default_factory=SimpleQueue
-    )
+    _capture_queue: SimpleQueue[tuple[int, ndarray]] = PrivateAttr(default_factory=SimpleQueue)
 
     _stimulus: TCSStimulus = PrivateAttr()
     _stimulus_done: Event = PrivateAttr(default_factory=_new_set_event)
@@ -114,18 +110,14 @@ class TCS(BaseHardware):
         return not self._stimulus_done.is_set()
 
     def info(self) -> str:
-        result = self.execute_command(
-            TCSCommand.READ_INFO, expected_pattern=self._INFO_RE
-        )
+        result = self.execute_command(TCSCommand.READ_INFO, expected_pattern=self._INFO_RE)
         if result is None:
             raise RuntimeError(f"{type(self).__name__} Device info request timed out")
 
         return result[1].group(1).decode(errors="replace").replace("\r", "\n").strip()
 
     def battery_info(self) -> dict[str, int | float]:
-        result = self.execute_command(
-            TCSCommand.READ_BATTERY, expected_pattern=self._BATTERY_RE
-        )
+        result = self.execute_command(TCSCommand.READ_BATTERY, expected_pattern=self._BATTERY_RE)
         if result is None:
             raise RuntimeError(f"{type(self).__name__} No response from device")
 
@@ -201,9 +193,7 @@ class TCS(BaseHardware):
     def reset(self) -> None:
         self._ensure_open()
         if self.stimulus_running:
-            raise RuntimeError(
-                f"{type(self).__name__} Cannot reset while a stimulus is running"
-            )
+            raise RuntimeError(f"{type(self).__name__} Cannot reset while a stimulus is running")
 
         self.execute_command(TCSCommand.RESET)
         precise_sleep(self._RESET_SETTLE_S)
@@ -257,9 +247,7 @@ class TCS(BaseHardware):
                 timeout=self.timeout,
             )
         except Exception as e:
-            raise RuntimeError(
-                f"{type(self).__name__} Serial initialization failed"
-            ) from e
+            raise RuntimeError(f"{type(self).__name__} Serial initialization failed") from e
 
         reader = ReaderThread(
             self._serial,
@@ -285,14 +273,10 @@ class TCS(BaseHardware):
         written = self._reader.write(command)
 
         if written != len(command):
-            LOGGER.warning(
-                f"{type(self).__name__} Partial write: {written}/{len(command)} bytes"
-            )
+            LOGGER.warning(f"{type(self).__name__} Partial write: {written}/{len(command)} bytes")
 
     def _apply_settings(self) -> None:
-        self.execute_command(
-            TCSCommand.SET_MAX_TEMPERATURE, round(self.maximum_temperature * 10)
-        )
+        self.execute_command(TCSCommand.SET_MAX_TEMPERATURE, round(self.maximum_temperature * 10))
         self.execute_command(TCSCommand.DISPLAY_TEMPERATURES_DURING_STIMULATION)
 
     def _handle_line(self, line: bytes, timestamp: int) -> None:
@@ -309,9 +293,7 @@ class TCS(BaseHardware):
         if len(values[0]) != self._N_VALUES:
             LOGGER.debug(f"{type(self).__name__} Ignoring unrecognised line:{line}")
             return
-        self._capture_queue.put_nowait(
-            (timestamp, array([float(v) for v in values[0]]))
-        )
+        self._capture_queue.put_nowait((timestamp, array([float(v) for v in values[0]])))
 
     def _dispatch_response(self, line: bytes, timestamp: int) -> bool:
         with self._pending_lock:
@@ -388,16 +370,13 @@ class TCS(BaseHardware):
                 f"{type(self).__name__} Calibration failed or timed out without response"
             )
 
-
         if not self._sleep(stimulus.pre_delay / 1000.0):
             return
 
         self.execute_command(TCSCommand.TRIGGER_STIMULATION)
         started = monotonic_ns()
         if self.beep:
-            self.execute_command(
-                TCSCommand.BUZZER, min(999, stimulus.duration // 10), 44
-            )
+            self.execute_command(TCSCommand.BUZZER, min(999, stimulus.duration // 10), 44)
 
         self.execute_command(
             TCSCommand.TRIGGER_CHANNEL_DURATION,
@@ -428,9 +407,7 @@ class TCS(BaseHardware):
 
         self._stimulus_thread.join()
         if self._stimulus_thread.is_alive():
-            LOGGER.warning(
-                f"{type(self).__name__} Trigger thread did not stop gracefully"
-            )
+            LOGGER.warning(f"{type(self).__name__} Trigger thread did not stop gracefully")
             del self._stimulus_thread
 
         self._stimulus_stop.clear()
