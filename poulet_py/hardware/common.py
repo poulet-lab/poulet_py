@@ -111,7 +111,7 @@ class BaseHardware(BaseModel, ABC):
                 self._stop_capture()
 
             if item is not None:
-                self._sample_to_buffer(item[1], item[0])
+                self._samples_to_buffer(item[1], item[0])
 
         with self._acquisition_condition:
             if self.acquisition_type == AcquisitionType.CONTINUOUS and timeout:
@@ -148,7 +148,7 @@ class BaseHardware(BaseModel, ABC):
                     if item is None:
                         break
 
-                    self._sample_to_buffer(item[1], item[0])
+                    self._samples_to_buffer(item[1], item[0])
                     acquired += 1
             finally:
                 self._stop_capture()
