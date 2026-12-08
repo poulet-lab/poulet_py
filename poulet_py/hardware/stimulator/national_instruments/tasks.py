@@ -334,11 +334,18 @@ class NIAnalogOutputTask(_NIOutputTask):
         self._writer = AnalogMultiChannelWriter(self._task.out_stream)
         self._writer.auto_start = False
 
+        _NIOutputTask.open(self)
+
+    def _close(self) -> None:
+        _NIOutputTask.close(self)
+        self._release_task()
+
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample(data, timeout=timeout)
 
     def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
         if isinstance(stimulus, (NIAnalogBaseStimulus, NIAnalogCompositeStimulus)):
+            self.stop_stimulus(0)
             return stimulus
 
 

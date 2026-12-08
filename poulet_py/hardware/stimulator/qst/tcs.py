@@ -54,9 +54,7 @@ class _TCSProtocol(Packetizer):
 class TCS(BaseHardware, BaseStimulator):
     _N_VALUES: int = 5
     _RESET_SETTLE_S: float = 2.0
-    _FLOAT_RE: Pattern[bytes] = regex_compile(
-        rb"[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?(\d+\.\d+)[+\-\s,]+?"
-    )
+    _FLOAT_RE: Pattern[bytes] = regex_compile(rb"[+\-\s,]+?(\d+\.\d+)")
     _INFO_RE: Pattern[bytes] = regex_compile(rb"(Firmware:\s+.*)")
     _BATTERY_RE: Pattern[bytes] = regex_compile(rb"(?P<voltage>\d+\.\d+)v\s+(?P<percent>\d+)%")
     _CALIBRATION_RE: Pattern[bytes] = regex_compile(rb"N(\d{3})")
@@ -282,13 +280,12 @@ class TCS(BaseHardware, BaseStimulator):
             return
 
         values = self._FLOAT_RE.findall(line)
-        if not values:
+        if not values or len(values) < self._N_VALUES:
             return
 
-        if len(values[0]) != self._N_VALUES:
-            LOGGER.debug(f"{type(self).__name__} Ignoring unrecognized line:{line}")
-            return
-        self._capture_queue.put_nowait((timestamp, array([float(v) for v in values[0]])))
+        self._capture_queue.put_nowait(
+            (timestamp, array([float(values[i]) for i in range(self._N_VALUES)]))
+        )
 
     def _dispatch_response(self, line: bytes, timestamp: int) -> None:
         with self._pending_lock:

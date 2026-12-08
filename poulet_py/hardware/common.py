@@ -300,7 +300,9 @@ class BaseStimulator(BaseClass):
     def open(self) -> None:
         if self._is_open:
             return
+
         self._is_open = True
+
         try:
             self._start_stimulus_thread()
         except Exception as e:
@@ -310,12 +312,15 @@ class BaseStimulator(BaseClass):
     def close(self) -> None:
         if not self._is_open:
             return
+
         self._is_open = False
+
         self.stop_stimulus(timeout=5.0)
         self._stop_stimulus_thread()
 
     def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
         self._ensure_open()
+
         stim = self._validate_stimulus(stimulus)
         if stim is None:
             return
@@ -323,6 +328,7 @@ class BaseStimulator(BaseClass):
         with self._lock:
             if self.stimulus_running:
                 raise RuntimeError(f"{type(self).__name__} Stimulus already running")
+
             stim.arm()
             self._stimulus = stim
             self._wake.set()
@@ -334,7 +340,9 @@ class BaseStimulator(BaseClass):
         stim = self._stimulus
         if stim is None or not stim.is_running:
             return
+
         stim.stop()
+
         if not stim.wait_finished(timeout):
             LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
 
@@ -342,9 +350,11 @@ class BaseStimulator(BaseClass):
         stim = self._stimulus
         if stim is None:
             return True
+
         finished = stim.wait_finished(timeout)
         if finished:
             self._raise_pending_error()
+
         return finished
 
     def _start_stimulus_thread(self) -> None:
@@ -362,8 +372,10 @@ class BaseStimulator(BaseClass):
         thread = self._thread
         if thread is None:
             return
+
         self._shutdown.set()
         self._wake.set()
+
         thread.join(timeout)
         if thread.is_alive():
             LOGGER.warning(f"{type(self).__name__} Stimulus thread did not stop gracefully")

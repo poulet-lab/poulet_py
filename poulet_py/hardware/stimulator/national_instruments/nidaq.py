@@ -151,11 +151,22 @@ class NIDaQ(BaseHardware, BaseStimulator):
         timestamp = self._ts_buffer[:got] - self._ts_buffer[got - 1] + mean(ts)
         return timestamp, self._internal_buffer[:got]
 
-    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
+        self._ensure_open()
+
         for task in self._write_tasks:
-            task.start_stimulus(stimulus.build(task._clock.rate))
+            task.start_stimulus(stimulus, wait=wait)
 
         self._write_clock_task._start()
+
+    def stop_stimulus(self, timeout: float | None = None) -> None:
+        self._write_clock_task._stop()
+
+        for task in self._write_tasks:
+            task.stop_stimulus(timeout=timeout)
+
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        pass
 
     def _set_internal_buffer(self) -> None:
         spec = self._get_sample_spec()
