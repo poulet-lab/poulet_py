@@ -1,11 +1,11 @@
 try:
     from collections.abc import Sequence
-    from typing import ClassVar
+    from typing import Any, ClassVar
 
     from pydantic import Field
 
-    from poulet_py import BaseStimulus
     from poulet_py.hardware import TCSCommand
+    from poulet_py.stimulus import BaseStimulus
 
 except ImportError as e:
     raise ImportError("""
@@ -86,7 +86,7 @@ class TCSStimulus(BaseStimulus):
         le=99999,
     )
 
-    def build(self, *args, **kwargs) -> Sequence[bytes]:
+    def build(self, *args: Any, **kwargs: Any) -> Sequence[bytes]:
         """
         Generate the sequence of commands needed to configure this stimulus.
 

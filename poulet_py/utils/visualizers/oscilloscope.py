@@ -4,8 +4,7 @@ try:
     from multiprocessing.queues import Queue
     from multiprocessing.synchronize import Event as TypeEvent
     from time import monotonic_ns
-    from types import TracebackType
-    from typing import Any, Literal, Self
+    from typing import Any, Literal
 
     from darkdetect import isDark
     from dearpygui.dearpygui import (
@@ -76,6 +75,7 @@ try:
     from screeninfo.common import Monitor
 
     from poulet_py import LOGGER
+    from poulet_py.config import BaseClass
     from poulet_py.utils.visualizers.common import (
         _INVALID,
         _LOCK_FRAMES,
@@ -410,7 +410,7 @@ class SeriesPanel(BaseModel):
             self._title_pos = pos
 
 
-class Oscilloscope(BaseModel):
+class Oscilloscope(BaseClass):
     title: str = Field(default="Oscilloscope")
     duration: float = Field(default=20.0, gt=0, description="Sweep length in x units (seconds)")
     max_points: int = Field(
@@ -781,18 +781,6 @@ class Oscilloscope(BaseModel):
                 except Exception:
                     LOGGER.exception("destroy_context() failed")
             self._ready.set()  # never leave open() waiting
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
 
 def _oscilloscope_process(

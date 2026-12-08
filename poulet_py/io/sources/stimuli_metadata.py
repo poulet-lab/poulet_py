@@ -3,7 +3,8 @@ try:
 
     from pydantic import Field
 
-    from poulet_py import LOGGER, BaseSource, dumps
+    from poulet_py import LOGGER, dumps
+    from poulet_py.io import BaseSource
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:

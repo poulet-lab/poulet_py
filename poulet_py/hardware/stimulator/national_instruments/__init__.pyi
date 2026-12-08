@@ -1,4 +1,3 @@
-# ruff: noqa TID252
 from .channels import (
     NIAnalogInputChannel,
     NIAnalogOutputChannel,

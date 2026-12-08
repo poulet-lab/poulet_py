@@ -1,6 +1,7 @@
 try:
     from abc import ABC, abstractmethod
     from collections.abc import Sequence
+    from typing import Any
 
     from numpy import (
         arange,
@@ -24,7 +25,7 @@ try:
     from numpy.typing import NDArray
     from pydantic import Field
 
-    from poulet_py import BaseStimulus
+    from poulet_py.stimulus import BaseStimulus
 
 except ImportError as e:
     raise ImportError("""
@@ -36,24 +37,13 @@ Missing 'stim' module. Install options:
 
 
 class NIAnalogBaseStimulus(BaseStimulus):
-    offset: float = Field(default=0.0)
-
     def build(self, rate: float) -> NDArray[float64]:
         if rate <= 0:
             raise ValueError("Sampling rate must be positive")
 
-        active_samples = int(self.duration * rate / 1000)
-        pre_samples = int(self.pre_delay * rate / 1000)
-        post_samples = int(self.post_delay * rate / 1000)
-
-        total_samples = pre_samples + active_samples + post_samples
-        signal = zeros(total_samples)
-
-        t = arange(active_samples) / rate
-        waveform = self._generate(t, rate)
-
-        signal[pre_samples : pre_samples + active_samples] = waveform
-        signal += self.offset
+        samples = int(self.duration * rate / 1000)
+        t = arange(samples) / rate
+        signal = self._generate(t, rate)
 
         return signal.reshape((1, -1))
 
@@ -182,6 +172,12 @@ class NISteppedAnalogStimulus(NIAnalogBaseStimulus):
 class NIAnalogCompositeStimulus(BaseStimulus):
     stimuli: Sequence[NIAnalogBaseStimulus] = Field(...)
 
+    def model_post_init(self, context: Any, /) -> None:
+        for stim in self.stimuli:
+            stim.post_delay = self.post_delay
+            stim.pre_delay = self.pre_delay
+            stim.duration = self.duration
+
     def build(self, rate: float) -> NDArray[float64]:
         if rate <= 0:
             raise ValueError("Sampling rate must be positive")
@@ -192,24 +188,13 @@ class NIAnalogCompositeStimulus(BaseStimulus):
 
 
 class NIDigitalBaseStimulus(BaseStimulus, ABC):
-    duration: int = Field(..., ge=1)
-    pre_delay: int = Field(default=0, ge=0)
-    post_delay: int = Field(default=0, ge=0)
-
     def build(self, rate: float) -> NDArray[uint32]:
         if rate <= 0:
             raise ValueError("Sampling rate must be positive")
 
-        active_samples = int(self.duration * rate / 1000)
-        pre_samples = int(self.pre_delay * rate / 1000)
-        post_samples = int(self.post_delay * rate / 1000)
-
-        total_samples = pre_samples + active_samples + post_samples
-        signal = zeros(total_samples, dtype=uint32)
-
-        active = self._generate(active_samples, rate)
-        signal[pre_samples : pre_samples + active_samples] = active
-        return signal.reshape((1, -1))
+        samples = int(self.duration * rate / 1000)
+        active = self._generate(samples, rate)
+        return active.reshape((1, -1))
 
     @abstractmethod
     def _generate(self, samples: int, rate: float) -> NDArray[uint32]: ...

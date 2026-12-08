@@ -3,7 +3,9 @@ try:
 
     from pydantic import Field
 
-    from poulet_py import LOGGER, BaseTrigger
+    from poulet_py import LOGGER
+    from poulet_py.hardware import BaseTrigger
+
 except ImportError as e:
     raise ImportError("""
 Missing 'triggers' module. Install options:

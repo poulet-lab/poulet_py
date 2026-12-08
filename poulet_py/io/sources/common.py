@@ -1,16 +1,17 @@
 try:
-    from abc import ABC, abstractmethod
+    from abc import abstractmethod
     from collections.abc import Callable
-    from enum import Enum
     from threading import Barrier, Event, Lock, Thread
     from time import sleep
-    from types import TracebackType
-    from typing import Literal, Self
+    from typing import Literal
 
     from numpy import concatenate, ndarray, zeros
-    from pydantic import BaseModel, Field, PrivateAttr
+    from pydantic import Field, PrivateAttr
 
-    from poulet_py import LOGGER, BaseStimulus, EventBus, SinkEvent
+    from poulet_py import LOGGER
+    from poulet_py.config import BaseClass
+    from poulet_py.io import EventBus, SinkEvent
+    from poulet_py.stimulus import BaseStimulus
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:
@@ -20,13 +21,7 @@ Missing 'sources' module. Install options:
 """) from e
 
 
-class AcquisitionType(str, Enum):
-    NONE = "None"
-    CONTINUOUS = "continuous"
-    FINITE = "finite"
-
-
-class BaseSource(BaseModel, ABC):
+class BaseSource(BaseClass):
     name: str = Field(..., description="Name of the data source")
     fire_on: Literal["all"] | tuple[type[BaseStimulus]] = Field(
         default="all", description="List of stimuli to fire on, or 'all' for all stimuli"
@@ -65,7 +60,6 @@ class BaseSource(BaseModel, ABC):
 
     _stimuli: tuple[BaseStimulus, ...] = PrivateAttr(default_factory=tuple)
     _max_stimulus_duration_ms: int = PrivateAttr(0)
-    _is_open: bool = PrivateAttr(default=False)
 
     _lock: Lock = PrivateAttr(default_factory=Lock)
     _buffer: ndarray = PrivateAttr()
@@ -83,8 +77,10 @@ class BaseSource(BaseModel, ABC):
 
     @abstractmethod
     def _open(self) -> None: ...
+
     @abstractmethod
     def _close(self) -> None: ...
+
     @abstractmethod
     def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]: ...
 
@@ -174,10 +170,6 @@ class BaseSource(BaseModel, ABC):
     def wait(self) -> bool:
         self._done_fire.wait()
         return True
-
-    def _ensure_open(self) -> None:
-        if not self._is_open:
-            raise RuntimeError(f"{type(self).__name__} needs to be opened first")
 
     def _ensure_buffer_size(self, n: int) -> None:
         with self._lock:
@@ -370,7 +362,8 @@ class BaseSource(BaseModel, ABC):
 
                 self._done_fire.set()
             except Exception as e:
-                LOGGER.exception(e)
+                LOGGER.exception(f"{type(self).__name__} file thread crashed")
+                self._error = e
                 self._stop_thread.set()
 
     def _publish_loop(self) -> None:
@@ -380,17 +373,6 @@ class BaseSource(BaseModel, ABC):
                 self._publish()
                 sleep(0.01)
             except Exception as e:
-                LOGGER.exception(e)
+                LOGGER.exception(f"{type(self).__name__} publish thread crashed")
+                self._error = e
                 self._stop_thread.set()
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()

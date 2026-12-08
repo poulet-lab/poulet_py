@@ -1,10 +1,11 @@
 try:
-    from abc import ABC, abstractmethod
+    from abc import abstractmethod
     from concurrent.futures import ThreadPoolExecutor
 
-    from pydantic import BaseModel, Field, PrivateAttr
+    from pydantic import Field, PrivateAttr
 
-    from poulet_py import BaseEvent
+    from poulet_py.config import BaseClass
+    from poulet_py.io import BaseEvent
 
 except ImportError as e:
     raise ImportError("""
@@ -15,51 +16,39 @@ Missing 'event' module. Install options:
 """) from e
 
 
-class EventHandler(BaseModel, ABC):
+class EventHandler(BaseClass):
     @abstractmethod
     def on_event(self, event: BaseEvent) -> None: ...
 
 
-class EventBus(BaseModel):
+class EventBus(BaseClass):
     max_workers: int | None = Field(
         default=None, description="Maximum number of threads for handling events"
     )
     _subs: list[EventHandler] = PrivateAttr(default_factory=list)
     _executor: ThreadPoolExecutor = PrivateAttr()
-    _is_open: bool = PrivateAttr(default=False)
 
-    def subscribe(self, handler: EventHandler):
+    def subscribe(self, handler: EventHandler) -> None:
         self._ensure_open()
         self._subs.append(handler)
 
-    def emit(self, event: BaseEvent):
+    def emit(self, event: BaseEvent) -> None:
         self._ensure_open()
 
         for handlers in self._subs:
             self._executor.submit(handlers.on_event, event)
 
-    def open(self):
+    def open(self) -> None:
         if self._is_open:
             return
 
         self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
         self._is_open = True
 
-    def close(self):
+    def close(self) -> None:
         if not self._is_open:
             return
 
         self._executor.shutdown()
         del self._executor
         self._is_open = False
-
-    def _ensure_open(self):
-        if not self._is_open:
-            raise RuntimeError(f"{type(self)} need to be opened first")
-
-    def __enter__(self):
-        self.open()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close()

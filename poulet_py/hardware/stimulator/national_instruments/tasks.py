@@ -20,13 +20,20 @@ try:
     from numpy import ascontiguousarray, ndarray, zeros
     from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
-    from poulet_py import AcquisitionType
+    from poulet_py.hardware import AcquisitionType, BaseStimulator
     from poulet_py.hardware.stimulator.national_instruments.channels import (
         NIAnalogInputChannel,
         NIAnalogOutputChannel,
         NIDigitalInputChannel,
         NIDigitalOutputChannel,
         _NIBaseChannel,
+    )
+    from poulet_py.stimulus import (
+        BaseStimulus,
+        NIAnalogBaseStimulus,
+        NIAnalogCompositeStimulus,
+        NIDigitalBaseStimulus,
+        NIDigitalCompositeStimulus,
     )
 except ImportError as e:
     raise ImportError("""
@@ -292,11 +299,15 @@ class NIDigitalInputTask(_NIInputTask):
         return got
 
 
-class _NIOutputTask(_NIChannelTask):
+class _NIOutputTask(_NIChannelTask, BaseStimulator):
     _writer: ChannelWriterBase = PrivateAttr()
 
     @abstractmethod
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None: ...
+
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        self._write(stimulus.build(self._clock.rate))
+        self._start()
 
 
 class NIAnalogOutputTask(_NIOutputTask):
@@ -325,6 +336,10 @@ class NIAnalogOutputTask(_NIOutputTask):
 
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample(data, timeout=timeout)
+
+    def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
+        if isinstance(stimulus, (NIAnalogBaseStimulus, NIAnalogCompositeStimulus)):
+            return stimulus
 
 
 class NIDigitalOutputTask(_NIOutputTask):
@@ -355,3 +370,7 @@ class NIDigitalOutputTask(_NIOutputTask):
 
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample_port_uint32(data, timeout=timeout)
+
+    def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
+        if not isinstance(stimulus, (NIDigitalBaseStimulus, NIDigitalCompositeStimulus)):
+            return stimulus

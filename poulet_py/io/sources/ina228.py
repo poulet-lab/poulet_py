@@ -11,8 +11,8 @@ try:
     from busio import I2C
     from pydantic import ConfigDict, Field, PrivateAttr
 
-    from poulet_py import LOGGER, BaseSource, precise_sleep
-
+    from poulet_py import LOGGER, precise_sleep
+    from poulet_py.io import BaseSource
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:

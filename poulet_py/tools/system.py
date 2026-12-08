@@ -8,7 +8,7 @@ Missing 'tools' module. Install options:
 """) from e
 
 
-def precise_sleep(t: float, precision: float = 0.0001):
+def precise_sleep(t: float, precision: float = 0.0001) -> None:
     duration_ns = int(t * 1e9)
     end = monotonic_ns() + duration_ns
     precision_ns = int(precision * 1e9)

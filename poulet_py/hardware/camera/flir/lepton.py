@@ -21,8 +21,8 @@ try:
     from numpy.ctypeslib import as_array
     from pydantic import Field, PrivateAttr
 
-    from poulet_py import SETTINGS, AcquisitionType
-    from poulet_py.hardware import BaseHardware
+    from poulet_py import SETTINGS
+    from poulet_py.hardware import AcquisitionType, BaseHardware
     from poulet_py.hardware.camera.flir.uvctypes import (
         OEM_UNIT_ID,
         RAD_UNIT_ID,
@@ -275,7 +275,7 @@ class Lepton(BaseHardware):
 
     def _on_raw_frame(self, raw: ndarray, timestamp: int) -> None:
         if self._direct:
-            self._sample_to_buffer(raw, timestamp)
+            self._samples_to_buffer(raw, timestamp)
         else:
             self._frame = raw
             self._frame_ready.set()

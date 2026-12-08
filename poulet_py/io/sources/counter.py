@@ -3,7 +3,8 @@ try:
 
     from pydantic import PrivateAttr
 
-    from poulet_py import BaseSource, precise_sleep
+    from poulet_py import precise_sleep
+    from poulet_py.io import BaseSource
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:

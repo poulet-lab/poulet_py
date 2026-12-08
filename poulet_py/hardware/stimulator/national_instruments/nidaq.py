@@ -3,19 +3,13 @@ try:
     from time import monotonic_ns
     from typing import Self
 
-    from nidaqmx.constants import WAIT_INFINITELY, Edge
+    from nidaqmx.constants import Edge
     from nidaqmx.system import System
     from nidaqmx.system.system import DeviceCollection
     from numpy import arange, mean, ndarray, zeros
     from pydantic import Field, PrivateAttr, model_validator
 
-    from poulet_py import (
-        NIAnalogBaseStimulus,
-        NIAnalogCompositeStimulus,
-        NIDigitalBaseStimulus,
-        NIDigitalCompositeStimulus,
-    )
-    from poulet_py.hardware import BaseHardware
+    from poulet_py.hardware import BaseHardware, BaseStimulator
     from poulet_py.hardware.stimulator.national_instruments.tasks import (
         NIAnalogInputTask,
         NIAnalogOutputTask,
@@ -37,7 +31,7 @@ Missing 'nidaq' module. Install options:
 """) from e
 
 
-class NIDaQ(BaseHardware):
+class NIDaQ(BaseHardware, BaseStimulator):
     device: str = Field(..., description='The device name (e.g., "Dev1") used by all tasks.')
     rate: float = Field(..., description="The sampling rate in Hz.")
     tasks: Sequence[_NIChannelTask] = Field(...)
@@ -84,32 +78,6 @@ class NIDaQ(BaseHardware):
             names.append(t.name)
 
         return self
-
-    def stimulate(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
-        self._ensure_open()
-
-        for task in self._write_tasks:
-            if (
-                isinstance(task, NIDigitalOutputTask)
-                and isinstance(stimulus, (NIDigitalBaseStimulus, NIDigitalCompositeStimulus))
-            ) or (
-                isinstance(task, NIAnalogOutputTask)
-                and isinstance(stimulus, (NIAnalogBaseStimulus, NIAnalogCompositeStimulus))
-            ):
-                task._write(stimulus.build(task._clock.rate))
-
-            task._start()
-
-        self._write_clock_task._start()
-
-        if wait:
-            self.stimulate_wait()
-
-    def stimulate_wait(self, timeout: float | None = None) -> bool:
-        self._ensure_open()
-
-        self._write_clock_task._wait_until_done(timeout or WAIT_INFINITELY)
-        return True
 
     def _create_clocks(self) -> None:
         read_line = write_line = None
@@ -182,6 +150,12 @@ class NIDaQ(BaseHardware):
 
         timestamp = self._ts_buffer[:got] - self._ts_buffer[got - 1] + mean(ts)
         return timestamp, self._internal_buffer[:got]
+
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        for task in self._write_tasks:
+            task.start_stimulus(stimulus.build(task._clock.rate))
+
+        self._write_clock_task._start()
 
     def _set_internal_buffer(self) -> None:
         spec = self._get_sample_spec()

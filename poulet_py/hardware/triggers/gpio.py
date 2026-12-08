@@ -5,7 +5,9 @@ try:
     from gpiozero import Button
     from pydantic import Field, PrivateAttr
 
-    from poulet_py import LOGGER, BaseTrigger, precise_sleep
+    from poulet_py import LOGGER, precise_sleep
+    from poulet_py.hardware import BaseTrigger
+
 except ImportError as e:
     raise ImportError("""
 Missing 'gpio' module. Install options:

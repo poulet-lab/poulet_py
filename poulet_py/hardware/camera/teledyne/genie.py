@@ -7,8 +7,8 @@ try:
     from pydantic import BaseModel, Field, IPvAnyAddress, PrivateAttr
     from pyGigEVision import GVCPClient, GVCPError, GVSPReceiver, discover
 
-    from poulet_py import LOGGER, AcquisitionType
-    from poulet_py.hardware import BaseHardware
+    from poulet_py import LOGGER
+    from poulet_py.hardware import AcquisitionType, BaseHardware
     from poulet_py.hardware.camera.teledyne.registers.genie import (
         GAIN_RAW_MAX,
         PACKET_SIZE_MAX,

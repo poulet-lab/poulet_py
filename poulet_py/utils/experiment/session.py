@@ -3,7 +3,6 @@ try:
     from secrets import choice
     from threading import Barrier, Event
     from time import time_ns
-    from types import TracebackType
     from typing import Literal, Self
 
     from prompt_toolkit import HTML
@@ -11,9 +10,11 @@ try:
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.patch_stdout import patch_stdout
     from prompt_toolkit.shortcuts.progress_bar import ProgressBar
-    from pydantic import BaseModel, Field, PrivateAttr, model_validator
+    from pydantic import Field, PrivateAttr, model_validator
 
-    from poulet_py import LOGGER, BaseSink, BaseSource, EventBus, precise_sleep, repeat
+    from poulet_py import LOGGER, precise_sleep, repeat
+    from poulet_py.config import BaseClass
+    from poulet_py.io import BaseSink, BaseSource, EventBus
     from poulet_py.utils.experiment import BaseMonitor, Block, MonitorCommands, Trial
 
 except ImportError as e:
@@ -25,7 +26,7 @@ Missing 'stimulator' module. Install options:
 """) from e
 
 
-class Session(BaseModel):
+class Session(BaseClass):
     """
     Main experiment orchestrator managing execution, data sources, and sinks.
 
@@ -58,7 +59,6 @@ class Session(BaseModel):
     _bus: EventBus = PrivateAttr(default_factory=EventBus)
     _external_bus: bool = PrivateAttr(default=False)
 
-    _is_open: bool = PrivateAttr(default=False)
     _started: Event = PrivateAttr(default_factory=Event)
     _paused: Event = PrivateAttr(default_factory=Event)
     _aborted: Event = PrivateAttr(default_factory=Event)
@@ -252,10 +252,6 @@ class Session(BaseModel):
                     self._monitor_control()
                     self._wait_paused()
 
-    def _ensure_open(self) -> None:
-        if not self._is_open:
-            raise RuntimeError(f"{type(self).__name__} need to be opened first")
-
     def _generate_bottom_toolbar(self) -> HTML:
         shortcuts = "<b>[ctrl-x]</b> Abort"
         status = "Idle"
@@ -331,15 +327,3 @@ class Session(BaseModel):
             self._paused.set()
         if self.monitor.command == MonitorCommands.RESUME:
             self._paused.clear()
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()

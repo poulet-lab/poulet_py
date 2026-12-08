@@ -1,15 +1,15 @@
 try:
     from abc import ABC, abstractmethod
-    from threading import Condition, Event, Thread
+    from enum import StrEnum
+    from threading import Condition, Event, Lock, Thread
     from time import monotonic_ns
-    from types import TracebackType
-    from typing import Self
 
     from numpy import ndarray, zeros
-    from pydantic import BaseModel, Field, PrivateAttr
+    from pydantic import Field, PrivateAttr
 
-    from poulet_py import LOGGER, AcquisitionType
-    from poulet_py.stimulus.common import BaseStimulus
+    from poulet_py import LOGGER
+    from poulet_py.config import BaseClass
+    from poulet_py.stimulus.common import BaseStimulus, StimulusState
 except ImportError as e:
     raise ImportError("""
 Missing 'hardware' module. Install options:
@@ -18,13 +18,17 @@ Missing 'hardware' module. Install options:
 """) from e
 
 
-class BaseHardware(BaseModel, ABC):
+class AcquisitionType(StrEnum):
+    NONE = "None"
+    CONTINUOUS = "continuous"
+    FINITE = "finite"
+
+
+class BaseHardware(BaseClass, ABC):
     acquisition_type: AcquisitionType = Field(
         default=AcquisitionType.FINITE, description="Type of data acquisition, continuous or finite"
     )
     buffer_size: int = Field(default=100, description="Size of the internal sampling queue", ge=1)
-
-    _is_open: bool = PrivateAttr(default=False)
 
     _buffer_idx: int = PrivateAttr(default=0)
     _buffer_needle: int = PrivateAttr(default=0)
@@ -34,7 +38,6 @@ class BaseHardware(BaseModel, ABC):
     _stop_acquisition_event: Event = PrivateAttr(default_factory=Event)
     _acquisition_condition: Condition = PrivateAttr(default_factory=Condition)
     _wake_at: int = PrivateAttr(1)
-    _error: Exception | None = PrivateAttr(None)
 
     @abstractmethod
     def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]: ...
@@ -53,14 +56,6 @@ class BaseHardware(BaseModel, ABC):
 
     @abstractmethod
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None: ...
-
-    def stimulate(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
-        "optional if hardware can stimulate"
-        pass
-
-    def stimulate_wait(self, timeout: float | None = None) -> bool:
-        "optional stimulate wait mechanism"
-        return False
 
     @property
     def is_open(self) -> bool:
@@ -193,12 +188,6 @@ class BaseHardware(BaseModel, ABC):
 
             return count
 
-    def _ensure_open(self) -> None:
-        if not self._is_open:
-            if self._error is not None:
-                raise RuntimeError(f"{type(self).__name__} Connection crashed") from self._error
-            raise RuntimeError(f"{type(self).__name__} connection is not open. Call open() first.")
-
     def _set_buffer(self) -> None:
         spec = self._get_sample_spec()
 
@@ -279,7 +268,7 @@ class BaseHardware(BaseModel, ABC):
                     self._samples_to_buffer(samples[1], samples[0])
 
         except Exception as e:
-            LOGGER.exception(e)
+            LOGGER.exception(f"{type(self).__name__} Acquisition thread crashed")
             self._error = e
             self._is_open = False
             with self._acquisition_condition:
@@ -287,14 +276,132 @@ class BaseHardware(BaseModel, ABC):
             self._close()
             self._release_buffer()
 
-    def __enter__(self) -> Self:
-        self.open()
-        return self
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
+class BaseStimulator(BaseClass):
+    _stimulus: BaseStimulus | None = PrivateAttr(default=None)
+    _lock: Lock = PrivateAttr(default_factory=Lock)
+    _wake: Event = PrivateAttr(default_factory=Event)
+    _shutdown: Event = PrivateAttr(default_factory=Event)
+    _thread: Thread | None = PrivateAttr(default=None)
+
+    @abstractmethod
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Called at onset. Drive the output; return at offset or when stim.stopped."""
+
+    def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
+        "Optional stimulus validation"
+        return stimulus
+
+    @property
+    def stimulus_running(self) -> bool:
+        stim = self._stimulus
+        return stim is not None and stim.is_running
+
+    def open(self) -> None:
+        if self._is_open:
+            return
+        self._is_open = True
+        try:
+            self._start_stimulus_thread()
+        except Exception as e:
+            self.close()
+            raise RuntimeError(f"{type(self).__name__} Failed to open") from e
+
+    def close(self) -> None:
+        if not self._is_open:
+            return
+        self._is_open = False
+        self.stop_stimulus(timeout=5.0)
+        self._stop_stimulus_thread()
+
+    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
+        self._ensure_open()
+        stim = self._validate_stimulus(stimulus)
+        if stim is None:
+            return
+
+        with self._lock:
+            if self.stimulus_running:
+                raise RuntimeError(f"{type(self).__name__} Stimulus already running")
+            stim.arm()
+            self._stimulus = stim
+            self._wake.set()
+
+        if wait:
+            self.wait_stimulus()
+
+    def stop_stimulus(self, timeout: float | None = None) -> None:
+        stim = self._stimulus
+        if stim is None or not stim.is_running:
+            return
+        stim.stop()
+        if not stim.wait_finished(timeout):
+            LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
+
+    def wait_stimulus(self, timeout: float | None = None) -> bool:
+        stim = self._stimulus
+        if stim is None:
+            return True
+        finished = stim.wait_finished(timeout)
+        if finished:
+            self._raise_pending_error()
+        return finished
+
+    def _start_stimulus_thread(self) -> None:
+        self._wake = Event()
+        self._shutdown = Event()
+        self._thread = Thread(
+            target=self._stimulus_thread_func,
+            args=(self._wake, self._shutdown),
+            daemon=True,
+            name=f"{type(self).__name__} stimulus thread",
+        )
+        self._thread.start()
+
+    def _stop_stimulus_thread(self, timeout: float = 5.0) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        self._shutdown.set()
+        self._wake.set()
+        thread.join(timeout)
+        if thread.is_alive():
+            LOGGER.warning(f"{type(self).__name__} Stimulus thread did not stop gracefully")
+        self._thread = None
+
+    def _stimulus_thread_func(self, wake: Event, shutdown: Event) -> None:
+        while True:
+            wake.wait()
+            wake.clear()
+            if shutdown.is_set():
+                break
+
+            stim = self._stimulus
+            if stim is None or not stim.is_running:
+                continue
+
+            try:
+                self._execute(stim)
+            except Exception as e:
+                if not stim.stopped:
+                    LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
+                    self._error = e
+            finally:
+                stim.finish()
+
+    def _execute(self, stim: BaseStimulus) -> None:
+        if stim.pre_delay:
+            if not stim.enter(StimulusState.PRE_DELAY) or stim.wait_until(stim.onset_ns):
+                return
+
+        if not stim.enter(StimulusState.STARTED):
+            return
+
+        self._run_stimulus(stim)
+        if stim.wait_until(stim.offset_ns):
+            return
+
+        if stim.post_delay:
+            if not stim.enter(StimulusState.POST_DELAY):
+                return
+            stim.wait_until(stim.end_ns)

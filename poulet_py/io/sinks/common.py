@@ -4,13 +4,14 @@ try:
     from queue import Full, Queue
     from threading import Thread
     from time import monotonic_ns, time_ns
-    from types import TracebackType
-    from typing import Any, Literal, Self
+    from typing import Any, Literal
 
     from numpy import ndarray
     from pydantic import Field, PrivateAttr
 
-    from poulet_py import LOGGER, BaseEvent, EventBus, EventHandler, SinkEvent
+    from poulet_py import LOGGER
+    from poulet_py.io import BaseEvent, EventBus, EventHandler, SinkEvent
+
 except ImportError as e:
     raise ImportError("""
 Missing 'sinks' module. Install options:
@@ -38,7 +39,6 @@ class BaseSink(EventHandler):
 
     _sink_queue: Queue[BaseEvent | None] = PrivateAttr()
     _sink_thread: Thread = PrivateAttr()
-    _is_open: bool = PrivateAttr(default=False)
 
     @abstractmethod
     def _open(self) -> None: ...
@@ -129,10 +129,6 @@ class BaseSink(EventHandler):
             finally:
                 self._sink_queue.task_done()
 
-    def _ensure_open(self) -> None:
-        if not self._is_open:
-            raise RuntimeError(f"{type(self)} need to be opened first")
-
     def _timestamp_converter(self, event: SinkEvent) -> SinkEvent:
         if isinstance(event.payload, ndarray):
             if self.convert_timestamp == "datetime":
@@ -145,15 +141,3 @@ class BaseSink(EventHandler):
                 event.payload["timestamp"][:] = self.convert_timestamp(event.payload["timestamp"])
 
         return event
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()

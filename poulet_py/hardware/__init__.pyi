@@ -1,6 +1,5 @@
-# ruff: noqa TID252
 from .camera import DCAM, DCAMPROP, BaslerCamera, GenericUSBCamera, GenieCamera, Lepton
-from .common import BaseHardware
+from .common import AcquisitionType, BaseHardware, BaseStimulator
 from .sensor import Soho
 from .stimulator import (
     TCS,
@@ -23,8 +22,10 @@ __all__ = [
     "DCAM",
     "DCAMPROP",
     "TCS",
+    "AcquisitionType",
     "Arduino",
     "BaseHardware",
+    "BaseStimulator",
     "BaseTrigger",
     "BaslerCamera",
     "GPIOTrigger",
