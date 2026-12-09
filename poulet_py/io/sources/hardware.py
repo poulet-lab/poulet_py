@@ -46,8 +46,6 @@ class HardwareSource(BaseSource):
                             continue
 
                         self._write_samples(sample)
-
-                self.device.stop_stimulus()
         else:
             precise_sleep(self._max_stimulus_duration_ms / 1000.0)
 

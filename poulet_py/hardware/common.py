@@ -302,19 +302,23 @@ class BaseStimulator(BaseClass):
             return
 
         self._is_open = True
-
-        try:
-            self._start_stimulus_thread()
-        except Exception as e:
-            self.close()
-            raise RuntimeError(f"{type(self).__name__} Failed to open") from e
+        self._open()
 
     def close(self) -> None:
         if not self._is_open:
             return
 
         self._is_open = False
+        self._close()
 
+    def _open(self):
+        try:
+            self._start_stimulus_thread()
+        except Exception as e:
+            self._close()
+            raise RuntimeError(f"{type(self).__name__} Failed to open") from e
+
+    def _close(self):
         self.stop_stimulus(timeout=5.0)
         self._stop_stimulus_thread()
 

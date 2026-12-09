@@ -3,9 +3,9 @@ try:
     from enum import StrEnum
     from threading import Event, Lock
     from time import monotonic_ns
-    from typing import Any
+    from typing import Any, Self
 
-    from pydantic import BaseModel, Field, PrivateAttr
+    from pydantic import BaseModel, Field, PrivateAttr, model_validator
 except ImportError as e:
     raise ImportError("""
 Missing 'stim' module. Install options:
@@ -40,6 +40,13 @@ class BaseStimulus(BaseModel, ABC):
     _idle: Event = PrivateAttr(default_factory=_new_set_event)
     _lock: Lock = PrivateAttr(default_factory=Lock)
     _t0_ns: int = PrivateAttr(default=0)
+
+    @model_validator(mode="after")
+    def _validate_name(self) -> Self:
+        if not self.name:
+            self.name = type(self).__name__
+
+        return self
 
     @abstractmethod
     def build(self, *args: Any, **kwargs: Any) -> Any: ...

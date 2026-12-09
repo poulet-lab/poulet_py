@@ -115,11 +115,10 @@ class NIDaQ(BaseHardware, BaseStimulator):
         for task in self.tasks:
             task._init()
 
-        self._start_stimulus_thread()
+        BaseStimulator._open(self)
 
     def _close(self) -> None:
-        self.stop_stimulus(timeout=5.0)
-        self._stop_stimulus_thread()
+        BaseStimulator._close(self)
 
         for task in self.tasks:
             task._deinit()
@@ -159,7 +158,8 @@ class NIDaQ(BaseHardware, BaseStimulator):
     def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
         # TODO task specific stimulus
         if not any(t._accepts(stimulus) for t in self._write_tasks):
-            raise ValueError(f"No output task accepts {type(stimulus).__name__}")
+            return None
+
         return stimulus
 
     def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:

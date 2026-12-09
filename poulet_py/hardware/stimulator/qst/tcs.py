@@ -172,7 +172,11 @@ class TCS(BaseHardware, BaseStimulator):
         if self.init in ("calibration", "all"):
             self.calibration()
 
+        BaseStimulator._open(self)
+
     def _close(self) -> None:
+        BaseStimulator._close(self)
+
         self._stop_stimulus_thread()
         self._close_serial()
 
