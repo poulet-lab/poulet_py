@@ -10,6 +10,7 @@ try:
         Edge,
         LineGrouping,
         OverwriteMode,
+        SampleTimingType,
         TaskMode,
     )
     from nidaqmx.constants import AcquisitionType as NIAcquisitionType
@@ -200,7 +201,6 @@ class _NIInputTask(_NIChannelTask):
 
     _reader: ChannelReaderBase = PrivateAttr()
     _raw: ndarray = PrivateAttr()
-    _capacity: int = PrivateAttr(default=0)
 
     def _setup_input_stream(self) -> None:
         if self._task is None:
@@ -212,13 +212,8 @@ class _NIInputTask(_NIChannelTask):
         if self._clock.acquisition_type == AcquisitionType.CONTINUOUS:
             stream.input_buf_size = self._clock.samps_per_chan
 
-        self._capacity = max(
-            1, min(self._clock.samps_per_chan, int(self._clock.rate * _BLOCK_SECONDS))
-        )
-        self._capacity = max(
-            1, min(self._clock.samps_per_chan, int(self._clock.rate * _BLOCK_SECONDS))
-        )
-        self._raw = zeros((self.n_channels, self._capacity), dtype=self.DTYPE)
+        capacity = max(1, min(self._clock.samps_per_chan, int(self._clock.rate * _BLOCK_SECONDS)))
+        self._raw = zeros((self.n_channels, capacity), dtype=self.DTYPE)
 
     @property
     def available_samples(self) -> int:
@@ -351,10 +346,30 @@ class _NIOutputTask(_NIChannelTask):
         self._stop()
         self._task.control(TaskMode.TASK_UNRESERVE)
         data = stimulus.build(self._clock.rate)
-        n = data.shape[-1]
+        n: int = data.shape[-1]
         self._cfg_sample_clock(samps_per_chan=n)
         self._write(data)
         return n
+
+    def _zero_values(self) -> list[float | int]:
+        res = []
+        for ch in self.channels:
+            if isinstance(ch, NIAnalogOutputChannel):
+                res.append(min(max(0.0, ch.min_val), ch.max_val))
+            elif isinstance(ch, NIDigitalOutputChannel):
+                res.append(0)
+
+        return res
+
+    def _zero_out_output(self) -> None:
+        if self._task is None:
+            return
+
+        self._stop()
+        self._task.control(TaskMode.TASK_UNRESERVE)
+        self._task.timing.samp_timing_type = SampleTimingType.ON_DEMAND
+        self._task.write(self._zero_values(), auto_start=True)
+        self._task.stop()
 
 
 class NIAnalogOutputTask(_NIOutputTask):
@@ -382,6 +397,7 @@ class NIAnalogOutputTask(_NIOutputTask):
         self._cfg_sample_clock()
         self._writer = AnalogMultiChannelWriter(self._task.out_stream)
         self._writer.auto_start = False
+        self._zero_out_output()
 
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample(data, timeout=timeout)
@@ -414,6 +430,7 @@ class NIDigitalOutputTask(_NIOutputTask):
         self._cfg_sample_clock()
         self._writer = DigitalMultiChannelWriter(self._task.out_stream)
         self._writer.auto_start = False
+        self._zero_out_output()
 
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample_port_uint32(data, timeout=timeout)

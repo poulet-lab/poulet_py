@@ -47,6 +47,7 @@ class NIDaQ(BaseHardware, BaseStimulator):
     _read_tasks: list[_NIInputTask] = PrivateAttr(default_factory=list)
     _write_clock_task: _NIClockTask = PrivateAttr()
     _write_tasks: list[_NIOutputTask] = PrivateAttr(default_factory=list)
+    _active_outputs: list[_NIOutputTask] = PrivateAttr(default_factory=list)
 
     _capturing: bool = PrivateAttr(default=False)
     _internal_buffer: ndarray = PrivateAttr()
@@ -78,31 +79,6 @@ class NIDaQ(BaseHardware, BaseStimulator):
             names.append(t.name)
 
         return self
-
-    def _create_clocks(self) -> None:
-        read_line = write_line = None
-
-        if self.clock_line is not None:
-            read_line = self.clock_line if isinstance(self.clock_line, int) else self.clock_line[0]
-            write_line = self.clock_line if isinstance(self.clock_line, int) else self.clock_line[0]
-
-        self._read_clock_task = _NIClockTask(
-            line=read_line,
-            rate=self.rate,
-            active_edge=self.active_edge,
-            samps_per_chan=self.buffer_size,
-            acquisition_type=self.acquisition_type,
-        )
-        self._read_clock_task._device = self.device
-
-        self._write_clock_task = _NIClockTask(
-            line=write_line,
-            rate=self.rate,
-            active_edge=self.active_edge,
-            samps_per_chan=self.buffer_size,
-            acquisition_type=self.acquisition_type,
-        )
-        self._write_clock_task._device = self.device
 
     def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
         return [("data", [(t.name, t.DTYPE, (t.n_channels,)) for t in self._read_tasks])]
@@ -147,10 +123,14 @@ class NIDaQ(BaseHardware, BaseStimulator):
 
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         ts = []
-        got = 0
+        got = []
         for task in self._read_tasks:
-            got = task._read(self._internal_buffer)
+            got.append(task._read(self._internal_buffer))
             ts.append(monotonic_ns())
+
+        got = max(got)
+        if got == 0:
+            return
 
         timestamp = self._ts_buffer[:got] - self._ts_buffer[got - 1] + mean(ts)
         return timestamp, self._internal_buffer[:got]
@@ -159,7 +139,6 @@ class NIDaQ(BaseHardware, BaseStimulator):
         # TODO task specific stimulus
         if not any(t._accepts(stimulus) for t in self._write_tasks):
             return None
-
         return stimulus
 
     def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
@@ -171,27 +150,41 @@ class NIDaQ(BaseHardware, BaseStimulator):
             for t in self._active_outputs:
                 t._start()
 
-    def _fire(self) -> None:
-        if self._write_clock_task.hardware_clock:
-            self._write_clock_task._start()
-        else:
-            for t in self._active_outputs:
-                t._start()
-
-    def _halt_outputs(self) -> None:
-        self._write_clock_task._stop()
-        for t in self._active_outputs:
-            t._stop()
-
     def _run_stimulus(self, stimulus: BaseStimulus) -> None:
         try:
             self._fire()
             stimulus.wait_until(stimulus.offset_ns)
+            self._wait_hw_done()
         finally:
             self._halt_outputs()
 
     def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
         self._halt_outputs()
+
+    def _create_clocks(self) -> None:
+        read_line = write_line = None
+
+        if self.clock_line is not None:
+            read_line = self.clock_line if isinstance(self.clock_line, int) else self.clock_line[0]
+            write_line = self.clock_line if isinstance(self.clock_line, int) else self.clock_line[1]
+
+        self._read_clock_task = _NIClockTask(
+            line=read_line,
+            rate=self.rate,
+            active_edge=self.active_edge,
+            samps_per_chan=self.buffer_size,
+            acquisition_type=self.acquisition_type,
+        )
+        self._read_clock_task._device = self.device
+
+        self._write_clock_task = _NIClockTask(
+            line=write_line,
+            rate=self.rate,
+            active_edge=self.active_edge,
+            samps_per_chan=self.buffer_size,
+            acquisition_type=self.acquisition_type,
+        )
+        self._write_clock_task._device = self.device
 
     def _set_internal_buffer(self) -> None:
         spec = self._get_sample_spec()
@@ -208,3 +201,30 @@ class NIDaQ(BaseHardware, BaseStimulator):
         buffer = getattr(self, "_ts_buffer", None)
         if buffer is not None:
             del self._ts_buffer
+
+    def _fire(self) -> None:
+        if self._write_clock_task.hardware_clock:
+            self._write_clock_task._start()
+        else:
+            for t in self._active_outputs:
+                t._start()
+
+    def _halt_outputs(self) -> None:
+        self._write_clock_task._stop()
+        for t in self._active_outputs:
+            t._zero_out_output()
+
+    def _wait_hw_done(self) -> None:
+        if self._write_clock_task.hardware_clock:
+            if self._write_clock_task._task is None:
+                return
+
+            while not self._write_clock_task._task.is_task_done():
+                pass
+
+        for t in self._active_outputs:
+            if t._task is None:
+                continue
+
+            while not t._task.is_task_done():
+                pass
