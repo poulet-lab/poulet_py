@@ -10,6 +10,7 @@ try:
         Edge,
         LineGrouping,
         OverwriteMode,
+        TaskMode,
     )
     from nidaqmx.constants import AcquisitionType as NIAcquisitionType
     from nidaqmx.stream_readers import AnalogMultiChannelReader, DigitalMultiChannelReader
@@ -20,7 +21,7 @@ try:
     from numpy import ascontiguousarray, ndarray, zeros
     from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
-    from poulet_py.hardware import AcquisitionType, BaseStimulator
+    from poulet_py.hardware import AcquisitionType
     from poulet_py.hardware.stimulator.national_instruments.channels import (
         NIAnalogInputChannel,
         NIAnalogOutputChannel,
@@ -31,9 +32,8 @@ try:
     from poulet_py.stimulus import (
         BaseStimulus,
         NIAnalogBaseStimulus,
-        NIAnalogCompositeStimulus,
+        NICompositeStimulus,
         NIDigitalBaseStimulus,
-        NIDigitalCompositeStimulus,
     )
 except ImportError as e:
     raise ImportError("""
@@ -73,9 +73,9 @@ class _NIBaseTask(BaseModel, ABC):
         return self
 
     @abstractmethod
-    def _open(self) -> None: ...
+    def _init(self) -> None: ...
 
-    def _close(self) -> None:
+    def _deinit(self) -> None:
         self._release_task()
 
     def _set_task(self) -> None:
@@ -123,7 +123,12 @@ class _NIClockTask(_NIBaseTask):
 
     _terminal: str = PrivateAttr(default="")
 
-    def _open(self) -> None:
+    @property
+    def hardware_clock(self) -> bool:
+        """False when clock_line is None (onboard sample clock, no counter task)."""
+        return self._task is not None
+
+    def _init(self) -> None:
         if self.line is None:
             return
 
@@ -138,10 +143,19 @@ class _NIClockTask(_NIBaseTask):
         )
 
         self._task.timing.cfg_implicit_timing(
-            sample_mode=self.to_ni_acquisition_type(), samps_per_chan=self.samps_per_chan
+            sample_mode=self._to_ni_acquisition_type(), samps_per_chan=self.samps_per_chan
         )
 
-    def to_ni_acquisition_type(self) -> NIAcquisitionType:
+    def _set_pulse_count(self, n: int) -> None:
+        if self._task is None:
+            return
+
+        self._task.control(TaskMode.TASK_UNRESERVE)
+        self._task.timing.cfg_implicit_timing(
+            sample_mode=NIAcquisitionType.FINITE, samps_per_chan=n
+        )
+
+    def _to_ni_acquisition_type(self) -> NIAcquisitionType:
         if self.acquisition_type == AcquisitionType.FINITE:
             return NIAcquisitionType.FINITE
         if self.acquisition_type == AcquisitionType.CONTINUOUS:
@@ -153,16 +167,19 @@ class _NIClockTask(_NIBaseTask):
 class _NIClockedTask(_NIBaseTask, ABC):
     _clock: _NIClockTask = PrivateAttr()
 
-    def _cfg_sample_clock(self) -> None:
+    def _cfg_sample_clock(self, samps_per_chan: int | None = None) -> None:
         if self._task is None:
-            raise
+            raise RuntimeError(f"{self.name}: task is not open")
 
+        finite = samps_per_chan is not None
         self._task.timing.cfg_samp_clk_timing(
             rate=self._clock.rate,
             source=self._clock._terminal,
             active_edge=self._clock.active_edge,
-            sample_mode=self._clock.to_ni_acquisition_type(),
-            samps_per_chan=self._clock.samps_per_chan,
+            sample_mode=NIAcquisitionType.FINITE
+            if finite
+            else self._clock._to_ni_acquisition_type(),
+            samps_per_chan=samps_per_chan if finite else self._clock.samps_per_chan,
         )
 
 
@@ -222,7 +239,7 @@ class NIAnalogInputTask(_NIInputTask, ABC):
 
     _reader: AnalogMultiChannelReader = PrivateAttr()
 
-    def _open(self) -> None:
+    def _init(self) -> None:
         self._set_task()
         if self._task is None:
             raise
@@ -268,7 +285,7 @@ class NIDigitalInputTask(_NIInputTask):
 
     _reader: DigitalMultiChannelReader = PrivateAttr()
 
-    def _open(self) -> None:
+    def _init(self) -> None:
         self._set_task()
         if self._task is None:
             raise
@@ -299,25 +316,57 @@ class NIDigitalInputTask(_NIInputTask):
         return got
 
 
-class _NIOutputTask(_NIChannelTask, BaseStimulator):
+class _NIOutputTask(_NIChannelTask):
+    STIMULUS_TYPES: ClassVar[
+        tuple[
+            NIAnalogBaseStimulus
+            | NIDigitalBaseStimulus
+            | NICompositeStimulus[NIAnalogBaseStimulus]
+            | NICompositeStimulus[NIDigitalBaseStimulus],
+            ...,
+        ]
+    ] = ()
+
     _writer: ChannelWriterBase = PrivateAttr()
 
     @abstractmethod
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None: ...
 
-    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
-        self._write(stimulus.build(self._clock.rate))
-        self._start()
+    def _accepts(self, stimulus: BaseStimulus) -> bool:
+        non_composite: tuple[NIAnalogBaseStimulus | NIDigitalBaseStimulus, ...] = tuple(
+            t for t in self.STIMULUS_TYPES if not isinstance(t, NICompositeStimulus)
+        )
+
+        if isinstance(stimulus, NICompositeStimulus) and isinstance(
+            stimulus.stimuli[0], non_composite
+        ):
+            return True
+
+        return isinstance(stimulus, non_composite)
+
+    def _prepare(self, stimulus: BaseStimulus) -> int:
+        if self._task is None:
+            raise RuntimeError(f"{self.name}: task is not open")
+
+        self._stop()
+        self._task.control(TaskMode.TASK_UNRESERVE)
+        data = stimulus.build(self._clock.rate)
+        n = data.shape[-1]
+        self._cfg_sample_clock(samps_per_chan=n)
+        self._write(data)
+        return n
 
 
 class NIAnalogOutputTask(_NIOutputTask):
+    STIMULUS_TYPES = (NIAnalogBaseStimulus, NICompositeStimulus[NIAnalogBaseStimulus])
+
     channels: Sequence[NIAnalogOutputChannel] = Field(
         ..., description="List of analog output channel configurations."
     )
 
     _writer: AnalogMultiChannelWriter = PrivateAttr()
 
-    def _open(self) -> None:
+    def _init(self) -> None:
         self._set_task()
         if self._task is None:
             raise
@@ -334,22 +383,13 @@ class NIAnalogOutputTask(_NIOutputTask):
         self._writer = AnalogMultiChannelWriter(self._task.out_stream)
         self._writer.auto_start = False
 
-        _NIOutputTask.open(self)
-
-    def _close(self) -> None:
-        _NIOutputTask.close(self)
-        self._release_task()
-
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample(data, timeout=timeout)
 
-    def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
-        if isinstance(stimulus, (NIAnalogBaseStimulus, NIAnalogCompositeStimulus)):
-            self.stop_stimulus(0)
-            return stimulus
-
 
 class NIDigitalOutputTask(_NIOutputTask):
+    STIMULUS_TYPES = (NIDigitalBaseStimulus, NICompositeStimulus[NIDigitalBaseStimulus])
+
     channels: Sequence[NIDigitalOutputChannel] = Field(
         ..., description="List of digital output channel configurations."
     )
@@ -360,7 +400,7 @@ class NIDigitalOutputTask(_NIOutputTask):
 
     _writer: DigitalMultiChannelWriter = PrivateAttr()
 
-    def _open(self) -> None:
+    def _init(self) -> None:
         self._set_task()
         if self._task is None:
             raise
@@ -377,7 +417,3 @@ class NIDigitalOutputTask(_NIOutputTask):
 
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         self._writer.write_many_sample_port_uint32(data, timeout=timeout)
-
-    def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
-        if not isinstance(stimulus, (NIDigitalBaseStimulus, NIDigitalCompositeStimulus)):
-            return stimulus

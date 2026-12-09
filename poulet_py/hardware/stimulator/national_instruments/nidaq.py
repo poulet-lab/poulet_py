@@ -109,18 +109,23 @@ class NIDaQ(BaseHardware, BaseStimulator):
 
     def _open(self) -> None:
         self._set_internal_buffer()
-        self._read_clock_task._open()
-        self._write_clock_task._open()
+        self._read_clock_task._init()
+        self._write_clock_task._init()
 
         for task in self.tasks:
-            task._open()
+            task._init()
+
+        self._start_stimulus_thread()
 
     def _close(self) -> None:
-        for task in self.tasks:
-            task._close()
+        self.stop_stimulus(timeout=5.0)
+        self._stop_stimulus_thread()
 
-        self._read_clock_task._close()
-        self._write_clock_task._close()
+        for task in self.tasks:
+            task._deinit()
+
+        self._read_clock_task._deinit()
+        self._write_clock_task._deinit()
         self._release_internal_buffer()
 
     def _start_capture(self) -> None:
@@ -151,22 +156,42 @@ class NIDaQ(BaseHardware, BaseStimulator):
         timestamp = self._ts_buffer[:got] - self._ts_buffer[got - 1] + mean(ts)
         return timestamp, self._internal_buffer[:got]
 
-    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
-        self._ensure_open()
+    def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
+        # TODO task specific stimulus
+        if not any(t._accepts(stimulus) for t in self._write_tasks):
+            raise ValueError(f"No output task accepts {type(stimulus).__name__}")
+        return stimulus
 
-        for task in self._write_tasks:
-            task.start_stimulus(stimulus, wait=wait)
+    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
+        self._active_outputs = [t for t in self._write_tasks if t._accepts(stimulus)]
+        n = max(t._prepare(stimulus) for t in self._active_outputs)
+        self._write_clock_task._set_pulse_count(n)
 
-        self._write_clock_task._start()
+        if self._write_clock_task.hardware_clock:
+            for t in self._active_outputs:
+                t._start()
 
-    def stop_stimulus(self, timeout: float | None = None) -> None:
+    def _fire(self) -> None:
+        if self._write_clock_task.hardware_clock:
+            self._write_clock_task._start()
+        else:
+            for t in self._active_outputs:
+                t._start()
+
+    def _halt_outputs(self) -> None:
         self._write_clock_task._stop()
-
-        for task in self._write_tasks:
-            task.stop_stimulus(timeout=timeout)
+        for t in self._active_outputs:
+            t._stop()
 
     def _run_stimulus(self, stimulus: BaseStimulus) -> None:
-        pass
+        try:
+            self._fire()
+            stimulus.wait_until(stimulus.offset_ns)
+        finally:
+            self._halt_outputs()
+
+    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
+        self._halt_outputs()
 
     def _set_internal_buffer(self) -> None:
         spec = self._get_sample_spec()

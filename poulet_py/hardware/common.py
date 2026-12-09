@@ -318,6 +318,14 @@ class BaseStimulator(BaseClass):
         self.stop_stimulus(timeout=5.0)
         self._stop_stimulus_thread()
 
+    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Optional. Runs in the caller's thread after the busy check and before arm(),
+        so slow work (building/loading waveforms) doesn't consume pre_delay."""
+
+    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Optional. Runs on the worker after every run (finished, stopped, failed) and
+        after a failed _prepare_stimulus. Must be idempotent."""
+
     def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
         self._ensure_open()
 
@@ -329,6 +337,11 @@ class BaseStimulator(BaseClass):
             if self.stimulus_running:
                 raise RuntimeError(f"{type(self).__name__} Stimulus already running")
 
+            try:
+                self._prepare_stimulus(stim)
+            except BaseException:
+                self._cleanup_stimulus(stim)
+                raise
             stim.arm()
             self._stimulus = stim
             self._wake.set()
@@ -399,7 +412,12 @@ class BaseStimulator(BaseClass):
                     LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
                     self._error = e
             finally:
-                stim.finish()
+                try:
+                    self._cleanup_stimulus(stim)
+                except Exception:
+                    LOGGER.exception(f"{type(self).__name__} Stimulus cleanup failed")
+                finally:
+                    stim.finish()
 
     def _execute(self, stim: BaseStimulus) -> None:
         if stim.pre_delay:

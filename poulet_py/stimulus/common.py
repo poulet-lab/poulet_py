@@ -44,7 +44,6 @@ class BaseStimulus(BaseModel, ABC):
     @abstractmethod
     def build(self, *args: Any, **kwargs: Any) -> Any: ...
 
-    # ---- read side -------------------------------------------------------
     @property
     def state(self) -> StimulusState:
         return self._state
@@ -69,7 +68,6 @@ class BaseStimulus(BaseModel, ABC):
     def end_ns(self) -> int:
         return self.offset_ns + self.post_delay * _MS
 
-    # ---- control ---------------------------------------------------------
     def arm(self) -> None:
         with self._lock:
             if not self._idle.is_set():
