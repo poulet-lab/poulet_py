@@ -19,7 +19,8 @@ try:
     from nidaqmx.stream_writers import AnalogMultiChannelWriter, DigitalMultiChannelWriter
     from nidaqmx.stream_writers._channel_writer_base import ChannelWriterBase
     from nidaqmx.utils import flatten_channel_string
-    from numpy import ascontiguousarray, ndarray, zeros
+    from numpy import empty, ndarray
+    from numpy.lib.recfunctions import unstructured_to_structured
     from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
     from poulet_py.hardware import AcquisitionType
@@ -202,6 +203,13 @@ class _NIInputTask(_NIChannelTask):
     _reader: ChannelReaderBase = PrivateAttr()
     _raw: ndarray = PrivateAttr()
 
+    @property
+    def available_samples(self) -> int:
+        return self._reader._in_stream.avail_samp_per_chan
+
+    @abstractmethod
+    def _read_into(self, r: ndarray, n: int, timeout: float) -> int: ...
+
     def _setup_input_stream(self) -> None:
         if self._task is None:
             raise
@@ -213,16 +221,22 @@ class _NIInputTask(_NIChannelTask):
             stream.input_buf_size = self._clock.samps_per_chan
 
         capacity = max(1, min(self._clock.samps_per_chan, int(self._clock.rate * _BLOCK_SECONDS)))
-        self._raw = zeros((self.n_channels, capacity), dtype=self.DTYPE)
+        self._raw = empty(self.n_channels * capacity, dtype=self.DTYPE)
 
-    @property
-    def available_samples(self) -> int:
-        return self._reader._in_stream.avail_samp_per_chan
-
-    @abstractmethod
     def _read(
         self, dest: ndarray, n: int = READ_ALL_AVAILABLE, timeout: float = WAIT_INFINITELY
-    ) -> int: ...
+    ) -> int:
+        if n == READ_ALL_AVAILABLE:
+            n = self.available_samples
+
+        n = min(n, self._raw.size // self.n_channels)
+        if n == 0:
+            return 0
+
+        r = self._raw[: self.n_channels * n].reshape(self.n_channels, n)
+        got = self._read_into(r, n, timeout)
+        dest[self.name][:got] = unstructured_to_structured(r[:, :got].T, names=self.channel_names)
+        return got
 
 
 class NIAnalogInputTask(_NIInputTask, ABC):
@@ -252,19 +266,8 @@ class NIAnalogInputTask(_NIInputTask, ABC):
         self._setup_input_stream()
         self._reader = AnalogMultiChannelReader(self._task.in_stream)
 
-    def _read(
-        self, dest: ndarray, n: int = READ_ALL_AVAILABLE, timeout: float = WAIT_INFINITELY
-    ) -> int:
-        if n == READ_ALL_AVAILABLE:
-            n = self.available_samples
-
-        if n == 0:
-            return 0
-
-        r = ascontiguousarray(self._raw[:, :n])
-        got = self._reader.read_many_sample(r, number_of_samples_per_channel=n, timeout=timeout)
-        dest[self.name][:got] = r[:, :got].T
-        return got
+    def _read_into(self, r: ndarray, n: int, timeout: float) -> int:
+        return self._reader.read_many_sample(r, number_of_samples_per_channel=n, timeout=timeout)
 
 
 class NIDigitalInputTask(_NIInputTask):
@@ -294,21 +297,10 @@ class NIDigitalInputTask(_NIInputTask):
         self._setup_input_stream()
         self._reader = DigitalMultiChannelReader(self._task.in_stream)
 
-    def _read(
-        self, dest: ndarray, n: int = READ_ALL_AVAILABLE, timeout: float = WAIT_INFINITELY
-    ) -> int:
-        if n == READ_ALL_AVAILABLE:
-            n = self.available_samples
-
-        if n == 0:
-            return 0
-
-        r = ascontiguousarray(self._raw[:, :n])
-        got = self._reader.read_many_sample_port_uint32(
+    def _read_into(self, r: ndarray, n: int, timeout: float) -> int:
+        return self._reader.read_many_sample_port_uint32(
             r, number_of_samples_per_channel=n, timeout=timeout
         )
-        dest[self.name][:got] = r[:, :got].T
-        return got
 
 
 class _NIOutputTask(_NIChannelTask):

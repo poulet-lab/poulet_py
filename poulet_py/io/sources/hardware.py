@@ -3,7 +3,7 @@ try:
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER, precise_sleep
-    from poulet_py.hardware import AcquisitionType, BaseHardware, BaseStimulator
+    from poulet_py.hardware import SAMPLE_SPEC, AcquisitionType, BaseHardware, BaseStimulator
     from poulet_py.io import BaseSource
 except ImportError as e:
     raise ImportError("""
@@ -19,7 +19,7 @@ class HardwareSource(BaseSource):
 
     _temp_buffer: ndarray = PrivateAttr()
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return self.device._get_sample_spec()
 
     def _open(self) -> None:

@@ -9,7 +9,7 @@ try:
     from numpy import arange, mean, ndarray, zeros
     from pydantic import Field, PrivateAttr, model_validator
 
-    from poulet_py.hardware import BaseHardware, BaseStimulator
+    from poulet_py.hardware import SAMPLE_SPEC, BaseHardware, BaseStimulator
     from poulet_py.hardware.stimulator.national_instruments.tasks import (
         NIAnalogInputTask,
         NIAnalogOutputTask,
@@ -80,8 +80,13 @@ class NIDaQ(BaseHardware, BaseStimulator):
 
         return self
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
-        return [("data", [(t.name, t.DTYPE, (t.n_channels,)) for t in self._read_tasks])]
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
+        return [
+            (
+                "data",
+                [(t.name, [(ch.name, t.DTYPE) for ch in t.channels]) for t in self._read_tasks],
+            )
+        ]
 
     def _open(self) -> None:
         self._set_internal_buffer()

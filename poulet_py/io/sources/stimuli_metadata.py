@@ -4,6 +4,7 @@ try:
     from pydantic import Field
 
     from poulet_py import LOGGER, dumps
+    from poulet_py.hardware import SAMPLE_SPEC
     from poulet_py.io import BaseSource
 except ImportError as e:
     raise ImportError("""
@@ -21,7 +22,7 @@ class StimuliMetadataSource(BaseSource):
         "Longer strings will be truncated.",
     )
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return [("metadata", f"S{self.max_string_length}")]
 
     def _open(self) -> None:

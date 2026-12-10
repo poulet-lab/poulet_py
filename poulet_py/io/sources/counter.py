@@ -4,6 +4,7 @@ try:
     from pydantic import PrivateAttr
 
     from poulet_py import precise_sleep
+    from poulet_py.hardware import SAMPLE_SPEC
     from poulet_py.io import BaseSource
 except ImportError as e:
     raise ImportError("""
@@ -17,7 +18,7 @@ Missing 'sources' module. Install options:
 class CounterSource(BaseSource):
     _counter: int = PrivateAttr(default=0)
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return [("counter", "uint64")]
 
     def _open(self) -> None:

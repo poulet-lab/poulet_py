@@ -22,7 +22,7 @@ try:
     from pydantic import Field, PrivateAttr
 
     from poulet_py import SETTINGS
-    from poulet_py.hardware import AcquisitionType, BaseHardware
+    from poulet_py.hardware import SAMPLE_SPEC, AcquisitionType, BaseHardware
     from poulet_py.hardware.camera.flir.uvctypes import (
         OEM_UNIT_ID,
         RAD_UNIT_ID,
@@ -188,7 +188,7 @@ class Lepton(BaseHardware):
 
     # ------------------------------------------------------------------ BaseHardware hooks
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return [("data", "uint16", (self._height, self._width))]
 
     def _open(self) -> None:

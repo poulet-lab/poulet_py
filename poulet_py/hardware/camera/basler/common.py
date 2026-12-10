@@ -14,7 +14,7 @@ try:
     )
 
     from poulet_py import LOGGER
-    from poulet_py.hardware import BaseHardware
+    from poulet_py.hardware import SAMPLE_SPEC, BaseHardware
 except ImportError as e:
     raise ImportError(f"""{__name__}:
 Missing 'camera' module. Install options:
@@ -155,7 +155,7 @@ class BaslerCamera(BaseHardware):
             "name": self._devices[self.device_index].GetFriendlyName(),
         }
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         width, height = self._camera.Width.Value, self._camera.Height.Value
         return [("data", self.pixel_type.to_numpy(), (height, width))]
 

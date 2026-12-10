@@ -8,7 +8,7 @@ try:
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER
-    from poulet_py.hardware import BaseHardware
+    from poulet_py.hardware import SAMPLE_SPEC, BaseHardware
     from poulet_py.hardware.camera.hamamatzu._api import (
         DCAM_IDPROP,
         DCAM_IDSTR,
@@ -293,7 +293,7 @@ class DCAM(BaseHardware):
                     )
                 self._framecount_till_software_trigger = self._software_trigger_cycle
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         height = self._internal_buffer.height * self.framebundle_number * self.number_of_view
         return [
             (

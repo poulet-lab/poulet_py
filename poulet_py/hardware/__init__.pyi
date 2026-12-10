@@ -1,5 +1,5 @@
 from .camera import DCAM, DCAMPROP, BaslerCamera, GenericUSBCamera, GenieCamera, Lepton
-from .common import AcquisitionType, BaseHardware, BaseStimulator
+from .common import SAMPLE_SPEC, AcquisitionType, BaseHardware, BaseStimulator
 from .sensor import Soho
 from .stimulator import (
     TCS,
@@ -21,6 +21,7 @@ from .triggers import BaseTrigger, GPIOTrigger, KeyboardTrigger
 __all__ = [
     "DCAM",
     "DCAMPROP",
+    "SAMPLE_SPEC",
     "TCS",
     "AcquisitionType",
     "Arduino",

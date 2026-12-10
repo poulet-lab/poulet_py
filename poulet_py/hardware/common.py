@@ -4,7 +4,7 @@ try:
     from threading import Condition, Event, Lock, Thread
     from time import monotonic_ns
 
-    from numpy import ndarray, zeros
+    from numpy import dtype, generic, ndarray, zeros
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER
@@ -16,6 +16,10 @@ Missing 'hardware' module. Install options:
 - Module:       pip install poulet_py[hardware]
 - Full:         pip install poulet_py[all]
 """) from e
+
+type DTYPE = str | type[generic] | dtype | SAMPLE_SPEC
+type STRUCTURED_FIELD = tuple[str, DTYPE] | tuple[str, DTYPE, tuple[int, ...]]
+type SAMPLE_SPEC = list[STRUCTURED_FIELD]
 
 
 class AcquisitionType(StrEnum):
@@ -40,7 +44,7 @@ class BaseHardware(BaseClass, ABC):
     _wake_at: int = PrivateAttr(1)
 
     @abstractmethod
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]: ...
+    def _get_sample_spec(self) -> SAMPLE_SPEC: ...
 
     @abstractmethod
     def _open(self) -> None: ...
@@ -311,14 +315,14 @@ class BaseStimulator(BaseClass):
         self._is_open = False
         self._close()
 
-    def _open(self):
+    def _open(self) -> None:
         try:
             self._start_stimulus_thread()
         except Exception as e:
             self._close()
             raise RuntimeError(f"{type(self).__name__} Failed to open") from e
 
-    def _close(self):
+    def _close(self) -> None:
         self.stop_stimulus(timeout=5.0)
         self._stop_stimulus_thread()
 

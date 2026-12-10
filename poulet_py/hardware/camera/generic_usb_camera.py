@@ -25,7 +25,7 @@ try:
     from pydantic import Field, PrivateAttr
 
     from poulet_py import LOGGER
-    from poulet_py.hardware import BaseHardware
+    from poulet_py.hardware import SAMPLE_SPEC, BaseHardware
 
 except ImportError as e:
     raise ImportError("""
@@ -63,7 +63,7 @@ class GenericUSBCamera(BaseHardware):
             devices.append(dev)
         return devices
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return [
             (
                 "data",
