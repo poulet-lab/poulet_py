@@ -6,7 +6,8 @@ try:
     from numpy import ndarray
     from pydantic import Field, PrivateAttr
 
-    from poulet_py import BaseEvent, BaseSink, SinkEvent, dumps
+    from poulet_py import dumps
+    from poulet_py.io import BaseEvent, BaseSink, SinkEvent
 
 except ImportError as e:
     raise ImportError("""

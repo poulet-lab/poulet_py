@@ -1,5 +1,5 @@
-# ruff: noqa TID252
+from .common import BaseClass
 from .logging import LOGGER, setup_logging
 from .settings import SETTINGS, Settings
 
-__all__ = ["LOGGER", "SETTINGS", "Settings", "setup_logging"]
+__all__ = ["LOGGER", "SETTINGS", "BaseClass", "Settings", "setup_logging"]

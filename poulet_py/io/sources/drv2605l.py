@@ -11,8 +11,10 @@ try:
     from pydantic import ConfigDict, Field, PrivateAttr, model_validator
     from pyftdi.i2c import I2cIOError, I2cNackError
 
-    from poulet_py import LOGGER, BaseSource, DRV2605Stimulus, precise_sleep
-    # from poulet_py.stimulus.drv2605l import DRV2605Stimulus
+    from poulet_py import LOGGER, precise_sleep
+    from poulet_py.io import BaseSource
+    from poulet_py.stimulus.drv2605l import DRV2605Stimulus
+
 except ImportError as e:
     raise ImportError(
         """

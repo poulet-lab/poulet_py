@@ -1,9 +1,10 @@
-# ruff: noqa TID252
-from .common import BaseStimulus, EmptyStimulus
+from .common import BaseStimulus, EmptyStimulus, StimulusState
+from .drv2605l import DRV2605Stimulus
 from .nidaq import (
     NIAnalogBaseStimulus,
     NIArbitraryAnalogStimulus,
     NIChirpAnalogStimulus,
+    NICompositeStimulus,
     NIConstantAnalogStimulus,
     NIConstantDigitalStimulus,
     NIDigitalBaseStimulus,
@@ -17,20 +18,17 @@ from .nidaq import (
     NISteppedAnalogStimulus,
     NITriangleAnalogStimulus,
     NIWhiteNoiseAnalogStimulus,
-    NIAnalogCompositeStimulus,
-    NIDigitalCompositeStimulus,
 )
 from .tcs import TCSStimulus
-from .drv2605l import DRV2605Stimulus
 
 __all__ = [
     "BaseStimulus",
-    "NIAnalogCompositeStimulus",
-    "NIDigitalCompositeStimulus",
+    "DRV2605Stimulus",
     "EmptyStimulus",
     "NIAnalogBaseStimulus",
     "NIArbitraryAnalogStimulus",
     "NIChirpAnalogStimulus",
+    "NICompositeStimulus",
     "NIConstantAnalogStimulus",
     "NIConstantDigitalStimulus",
     "NIDigitalBaseStimulus",
@@ -44,6 +42,6 @@ __all__ = [
     "NISteppedAnalogStimulus",
     "NITriangleAnalogStimulus",
     "NIWhiteNoiseAnalogStimulus",
+    "StimulusState",
     "TCSStimulus",
-    "DRV2605Stimulus",
 ]

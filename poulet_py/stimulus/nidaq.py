@@ -1,30 +1,27 @@
 try:
-    from abc import ABC, abstractmethod
+    from abc import abstractmethod
     from collections.abc import Sequence
+    from typing import Any, Generic, TypeVar
 
     from numpy import (
         arange,
         arcsin,
         asarray,
-        ceil,
+        concatenate,
         cumsum,
         deg2rad,
         float64,
         ones,
-        ones_like,
         pi,
         sin,
-        stack,
-        tile,
         uint32,
         zeros,
-        zeros_like,
     )
     from numpy.random import default_rng
     from numpy.typing import NDArray
     from pydantic import Field
 
-    from poulet_py import BaseStimulus
+    from poulet_py.stimulus import BaseStimulus
 
 except ImportError as e:
     raise ImportError("""
@@ -35,37 +32,36 @@ Missing 'stim' module. Install options:
 """) from e
 
 
-class NIAnalogBaseStimulus(BaseStimulus):
-    offset: float = Field(default=0.0)
-
-    def build(self, rate: float) -> NDArray[float64]:
+class _NIBaseStimulus(BaseStimulus):
+    def build(self, rate: float) -> NDArray:
         if rate <= 0:
-            raise ValueError("Sampling rate must be positive")
+            raise ValueError(f"{type(self).__name__} Sampling rate must be positive")
 
-        active_samples = int(self.duration * rate / 1000)
-        pre_samples = int(self.pre_delay * rate / 1000)
-        post_samples = int(self.post_delay * rate / 1000)
-
-        total_samples = pre_samples + active_samples + post_samples
-        signal = zeros(total_samples)
-
-        t = arange(active_samples) / rate
-        waveform = self._generate(t, rate)
-
-        signal[pre_samples : pre_samples + active_samples] = waveform
-        signal += self.offset
+        samples = int(self.duration * rate / 1000)
+        if samples <= 0:
+            raise ValueError(
+                f"{type(self).__name__} Stimulus duration {self.duration} on sample rate {rate} "
+                "produce less than one sample"
+            )
+        signal = self._generate(samples, rate)
+        signal[-1] = 0
 
         return signal.reshape((1, -1))
 
     @abstractmethod
-    def _generate(self, t: NDArray[float64], rate: float) -> NDArray[float64]: ...
+    def _generate(self, samples: int, rate: float) -> NDArray: ...
+
+
+class NIAnalogBaseStimulus(_NIBaseStimulus):
+    pass
 
 
 class NIConstantAnalogStimulus(NIAnalogBaseStimulus):
     amplitude: float = Field(1.0, description="", ge=0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
-        return ones_like(t) * self.amplitude
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
+        y = ones(samples) * self.amplitude
+        return y
 
 
 class NISineAnalogStimulus(NIAnalogBaseStimulus):
@@ -73,9 +69,11 @@ class NISineAnalogStimulus(NIAnalogBaseStimulus):
     amplitude: float = Field(default=1.0, description="", ge=0)
     phase: float = Field(default=0.0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
         omega = 2 * pi * self.frequency
-        return self.amplitude * sin(omega * t + deg2rad(self.phase))
+        y = arange(samples) / rate
+        y = self.amplitude * sin(omega * y + deg2rad(self.phase))
+        return y
 
 
 class NISquareAnalogStimulus(NIAnalogBaseStimulus):
@@ -83,34 +81,40 @@ class NISquareAnalogStimulus(NIAnalogBaseStimulus):
     amplitude: float = Field(default=1.0)
     duty_cycle: float = Field(default=0.5, ge=0, le=1)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
         period = 1 / self.frequency
-        return (self.amplitude * ((t % period) < (self.duty_cycle * period))).astype(float64)
+        y = arange(samples) / rate
+        y = (self.amplitude * ((y % period) < (self.duty_cycle * period))).astype(float64)
+        return y
 
 
 class NITriangleAnalogStimulus(NIAnalogBaseStimulus):
     frequency: float = Field(..., gt=0)
     amplitude: float = Field(default=1.0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
-        return self.amplitude * (2 / pi) * arcsin(sin(2 * pi * self.frequency * t))
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
+        y = arange(samples) / rate
+        y = self.amplitude * (2 / pi) * arcsin(sin(2 * pi * self.frequency * y))
+        return y
 
 
 class NISawAnalogStimulus(NIAnalogBaseStimulus):
     frequency: float = Field(..., gt=0)
     amplitude: float = Field(default=1.0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
-        return self.amplitude * (2 * (t * self.frequency % 1) - 1)
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
+        y = arange(samples) / rate
+        y = self.amplitude * (2 * (y * self.frequency % 1) - 1)
+        return y
 
 
 class NIPulseAnalogStimulus(NIAnalogBaseStimulus):
     pulse_width: int = Field(..., gt=0)
     amplitude: float = Field(default=1.0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
         samples = int(self.pulse_width * rate / 1000)
-        y = zeros_like(t)
+        y = zeros(samples)
         y[:samples] = self.amplitude
         return y
 
@@ -120,14 +124,14 @@ class NIPulseTrainAnalogStimulus(NIAnalogBaseStimulus):
     pulse_interval: int = Field(..., gt=0)
     amplitude: float = Field(default=1.0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
         width = int(self.pulse_width * rate / 1000)
         interval = int(self.pulse_interval * rate / 1000)
-        period = width + interval
 
-        idx = arange(len(t))
-        mask = (idx % period) < width
-        return self.amplitude * mask.astype(float)
+        y = arange(samples)
+        y = (y % interval) < width
+        y = self.amplitude * y.astype(float)
+        return y
 
 
 class NIChirpAnalogStimulus(NIAnalogBaseStimulus):
@@ -135,89 +139,69 @@ class NIChirpAnalogStimulus(NIAnalogBaseStimulus):
     f_end: float = Field(..., gt=0)
     amplitude: float = Field(default=1.0)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
+        y = arange(samples) / rate
+
         dt = 1 / rate
-        sweep = self.f_start + (self.f_end - self.f_start) * (t / t[-1])
+        sweep = self.f_start + (self.f_end - self.f_start) * (y / y[-1])
         phase = 2 * pi * cumsum(sweep) * dt
-        return self.amplitude * sin(phase)
+
+        y = self.amplitude * sin(phase)
+        return y
 
 
 class NIWhiteNoiseAnalogStimulus(NIAnalogBaseStimulus):
     amplitude: float = Field(default=1.0)
-    std: float = Field(default=0.1)
+    std: float = Field(default=0.1, ge=0)
     seed: int | None = Field(default=None)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
         rng = default_rng(self.seed)
-        return self.amplitude * rng.normal(0, self.std, len(t))
+        return self.amplitude * rng.normal(0, self.std, samples)
 
 
 class NIArbitraryAnalogStimulus(NIAnalogBaseStimulus):
     waveform: Sequence[float] = Field(...)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
-        data = asarray(self.waveform, dtype=float)
-        tiled = tile(data, int(ceil(len(t) / len(data))))
-        return tiled[: len(t)]
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
+        waveform = asarray(self.waveform, dtype=float64)
+
+        if waveform.size == 0:
+            raise ValueError(f"{type(self).__name__} Waveform cannot be empty")
+
+        y = waveform[arange(samples) % waveform.size]
+        return y
 
 
 class NISteppedAnalogStimulus(NIAnalogBaseStimulus):
     step_values: Sequence[float] = Field(...)
     step_durations: Sequence[int] = Field(...)
 
-    def _generate(self, t, rate) -> NDArray[float64]:
-        y = zeros_like(t)
-        cursor = 0
+    def _generate(self, samples: int, rate: float) -> NDArray[float64]:
+        y = zeros(samples, dtype=float64)
 
-        for value, duration in zip(self.step_values, self.step_durations, strict=False):
-            samples = int(duration * rate / 1000)
-            y[cursor : cursor + samples] = value
-            cursor += samples
-            if cursor >= len(t):
+        cursor = 0
+        for value, duration in zip(self.step_values, self.step_durations, strict=True):
+            width = int(duration * rate / 1000)
+            end = min(cursor + width, samples)
+
+            y[cursor:end] = value
+            cursor = end
+
+            if cursor >= samples:
                 break
 
         return y
 
 
-class NIAnalogCompositeStimulus(BaseStimulus):
-    stimuli: Sequence[NIAnalogBaseStimulus] = Field(...)
-
-    def build(self, rate: float) -> NDArray[float64]:
-        if rate <= 0:
-            raise ValueError("Sampling rate must be positive")
-        build = []
-        for stim in self.stimuli:
-            build.append(stim.build(rate))
-        return stack(build).squeeze()
-
-
-class NIDigitalBaseStimulus(BaseStimulus, ABC):
-    duration: int = Field(..., ge=1)
-    pre_delay: int = Field(default=0, ge=0)
-    post_delay: int = Field(default=0, ge=0)
-
-    def build(self, rate: float) -> NDArray[uint32]:
-        if rate <= 0:
-            raise ValueError("Sampling rate must be positive")
-
-        active_samples = int(self.duration * rate / 1000)
-        pre_samples = int(self.pre_delay * rate / 1000)
-        post_samples = int(self.post_delay * rate / 1000)
-
-        total_samples = pre_samples + active_samples + post_samples
-        signal = zeros(total_samples, dtype=uint32)
-
-        active = self._generate(active_samples, rate)
-        signal[pre_samples : pre_samples + active_samples] = active
-        return signal.reshape((1, -1))
-
-    @abstractmethod
-    def _generate(self, samples: int, rate: float) -> NDArray[uint32]: ...
+class NIDigitalBaseStimulus(_NIBaseStimulus):
+    pass
 
 
 class NIConstantDigitalStimulus(NIDigitalBaseStimulus):
     def _generate(self, samples: int, rate: float) -> NDArray[uint32]:
-        return ones(samples, dtype=uint32)
+        y = ones(samples, dtype=uint32)
+        return y
 
 
 class NIPulseDigitalStimulus(NIDigitalBaseStimulus):
@@ -226,7 +210,7 @@ class NIPulseDigitalStimulus(NIDigitalBaseStimulus):
     def _generate(self, samples: int, rate: float) -> NDArray[uint32]:
         width_samples = int(self.pulse_width * rate / 1000)
         y = zeros(samples, dtype=uint32)
-        y[:width_samples] = True
+        y[:width_samples] = 1
         return y
 
 
@@ -238,18 +222,25 @@ class NIPulseTrainDigitalStimulus(NIDigitalBaseStimulus):
         width_samples = int(self.pulse_width * rate / 1000)
         interval_samples = int(self.pulse_interval * rate / 1000)
         period = width_samples + interval_samples
-        idx = arange(samples)
-        return ((idx % period) < width_samples).astype(uint32)
+        y = arange(samples)
+        y = ((y % period) < width_samples).astype(uint32)
+        return y
 
 
-class NIDigitalCompositeStimulus(BaseStimulus):
-    stimuli: Sequence[NIDigitalBaseStimulus] = Field(...)
+T = TypeVar("T", bound=NIAnalogBaseStimulus | NIDigitalBaseStimulus)
 
-    def build(self, rate: float) -> NDArray[float64]:
-        if rate <= 0:
-            raise ValueError("Sampling rate must be positive")
 
-        build = []
+class NICompositeStimulus(BaseStimulus, Generic[T]):
+    stimuli: Sequence[T] = Field(...)
+
+    def model_post_init(self, context: Any, /) -> None:
         for stim in self.stimuli:
-            build.append(stim.build(rate))
-        return stack(build).squeeze()
+            stim.post_delay = self.post_delay
+            stim.pre_delay = self.pre_delay
+            stim.duration = self.duration
+
+    def build(self, rate: float) -> NDArray:
+        if rate <= 0:
+            raise ValueError(f"{type(self).__name__} Sampling rate must be positive")
+
+        return concatenate([stim.build(rate) for stim in self.stimuli], axis=0)

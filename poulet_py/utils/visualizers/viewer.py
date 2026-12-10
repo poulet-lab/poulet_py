@@ -5,8 +5,7 @@ try:
     from multiprocessing.queues import Queue
     from multiprocessing.synchronize import Event as TypeEvent
     from time import monotonic, monotonic_ns
-    from types import TracebackType
-    from typing import Any, Literal, NamedTuple, Self
+    from typing import Any, Literal, NamedTuple
 
     from darkdetect import isDark
     from dearpygui.dearpygui import (
@@ -61,10 +60,11 @@ try:
         sqrt,
     )
     from numpy._core.numeric import ones
-    from pydantic import BaseModel, Field, PrivateAttr, field_validator
+    from pydantic import Field, PrivateAttr, field_validator
     from screeninfo import ScreenInfoError, get_monitors
 
-    from poulet_py.config.logging import LOGGER
+    from poulet_py import LOGGER
+    from poulet_py.config import BaseClass
     from poulet_py.utils.visualizers.common import (
         _CHANNELS,
         _LOCK_FRAMES,
@@ -294,7 +294,7 @@ class _Panel:
             configure_item(self.plot, label=text)
 
 
-class Viewer(BaseModel):
+class Viewer(BaseClass):
     title: str = Field(default="Visualizer")
     fps: float | None = Field(
         default=None,
@@ -671,18 +671,6 @@ class Viewer(BaseModel):
                 except Exception:
                     LOGGER.exception("destroy_context() failed")
             self._ready.set()  # never leave open() waiting
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
 
 def _viewer_process(

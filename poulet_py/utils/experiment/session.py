@@ -3,7 +3,6 @@ try:
     from secrets import choice
     from threading import Barrier, Event
     from time import time_ns
-    from types import TracebackType
     from typing import Literal, Self
 
     from prompt_toolkit import HTML
@@ -11,9 +10,11 @@ try:
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.patch_stdout import patch_stdout
     from prompt_toolkit.shortcuts.progress_bar import ProgressBar
-    from pydantic import BaseModel, Field, PrivateAttr, model_validator
+    from pydantic import Field, PrivateAttr, model_validator
 
-    from poulet_py import LOGGER, BaseSink, BaseSource, EventBus, precise_sleep, repeat
+    from poulet_py import LOGGER, precise_sleep, repeat
+    from poulet_py.config import BaseClass
+    from poulet_py.io import BaseSink, BaseSource, EventBus
     from poulet_py.utils.experiment import BaseMonitor, Block, MonitorCommands, Trial
 
 except ImportError as e:
@@ -25,7 +26,7 @@ Missing 'stimulator' module. Install options:
 """) from e
 
 
-class Session(BaseModel):
+class Session(BaseClass):
     """
     Main experiment orchestrator managing execution, data sources, and sinks.
 
@@ -58,7 +59,6 @@ class Session(BaseModel):
     _bus: EventBus = PrivateAttr(default_factory=EventBus)
     _external_bus: bool = PrivateAttr(default=False)
 
-    _is_open: bool = PrivateAttr(default=False)
     _started: Event = PrivateAttr(default_factory=Event)
     _paused: Event = PrivateAttr(default_factory=Event)
     _aborted: Event = PrivateAttr(default_factory=Event)
@@ -202,61 +202,55 @@ class Session(BaseModel):
 
         blocks = self._expand_trials()
 
-        with ProgressBar(
-            key_bindings=self._key_bindings, bottom_toolbar=self._generate_bottom_toolbar
-        ) as pb:
-            with patch_stdout():
-                self._wait_not_started()
+        with (
+            ProgressBar(
+                key_bindings=self._key_bindings, bottom_toolbar=self._generate_bottom_toolbar
+            ) as pb,
+            patch_stdout(),
+        ):
+            self._wait_not_started()
 
-                for block, trials in pb(blocks, total=len(blocks), label="Blocks"):
-                    for trial_idx, trial in pb(
-                        enumerate(trials), total=len(trials), label="Trials"
-                    ):
-                        current_trial = trial
+            for block, trials in pb(blocks, total=len(blocks), label="Blocks"):
+                for trial_idx, trial in pb(enumerate(trials), total=len(trials), label="Trials"):
+                    current_trial = trial
 
-                        if self._aborted.is_set():
-                            break
+                    if self._aborted.is_set():
+                        break
 
-                        if self.monitor:
-                            current_trial = self.monitor.check_trial(current_trial)
+                    if self.monitor:
+                        current_trial = self.monitor.check_trial(current_trial)
 
-                        if not current_trial:
+                    if not current_trial:
+                        continue
+
+                    if block.trigger and not block.trigger.wait():
+                        if block.trigger_policy == "skip":
+                            LOGGER.warning(
+                                f"Trigger failed for trial {current_trial.name} in block {block.name}, skipping trial."
+                            )
                             continue
 
-                        if block.trigger and not block.trigger.wait():
-                            if block.trigger_policy == "skip":
-                                LOGGER.warning(
-                                    f"Trigger failed for trial {current_trial.name} in block {block.name}, skipping trial."
-                                )
-                                continue
+                        raise RuntimeError(
+                            f"Trigger failed for trial {current_trial.name} in block {block.name}"
+                        )
 
-                            raise RuntimeError(
-                                f"Trigger failed for trial {current_trial.name} in block {block.name}"
-                            )
+                    current_trial.isi = self.get_isi(current_trial.isi or block.isi or self.isi)
 
-                        current_trial.isi = self.get_isi(current_trial.isi or block.isi or self.isi)
+                    trial_info = current_trial.model_dump(serialize_as_any=True)
+                    LOGGER.info("Trial %d: %s", trial_idx, trial_info)
 
-                        trial_info = current_trial.model_dump(exclude_unset=True, exclude_none=True)
-                        LOGGER.info("Trial %d: %s", trial_idx, trial_info)
+                    for s in self.sources:
+                        if s.has_crashed:
+                            # TODO gracefully close the rest
+                            raise RuntimeError(f"Source {s.name} has crashed, Stopping Experiment")
+                        s.fire(current_trial.stimuli)
 
-                        for s in self.sources:
-                            if s.has_crashed:
-                                # TODO gracefully close the rest
-                                raise RuntimeError(
-                                    f"Source {s.name} has crashed, Stopping Experiment"
-                                )
-                            s.fire(current_trial.stimuli)
+                    for s in self.sources:
+                        s.wait()
 
-                        for s in self.sources:
-                            s.wait()
-
-                        precise_sleep(current_trial.isi / 1000.0)
-                        self._monitor_control()
-                        self._wait_paused()
-
-    def _ensure_open(self) -> None:
-        if not self._is_open:
-            raise RuntimeError(f"{type(self).__name__} need to be opened first")
+                    precise_sleep(current_trial.isi / 1000.0)
+                    self._monitor_control()
+                    self._wait_paused()
 
     def _generate_bottom_toolbar(self) -> HTML:
         shortcuts = "<b>[ctrl-x]</b> Abort"
@@ -333,15 +327,3 @@ class Session(BaseModel):
             self._paused.set()
         if self.monitor.command == MonitorCommands.RESUME:
             self._paused.clear()
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()

@@ -1,7 +1,10 @@
-from poulet_py import BaseEvent, BaseSink, Oscilloscope, SinkEvent
+try:
+    from poulet_py.io import BaseEvent, BaseSink, SinkEvent
+    from poulet_py.utils.visualizers import Oscilloscope
+except Exception as e:
+    raise e
 
 
-# TODO macos need osc to run on main thread and the rest on subthreads
 class OscSink(BaseSink, Oscilloscope):
     def _open(self) -> None:
         Oscilloscope.open(self)

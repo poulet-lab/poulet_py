@@ -1,7 +1,10 @@
 try:
-    from abc import ABC, abstractmethod
+    from abc import abstractmethod
+    from typing import Any
 
-    from pydantic import BaseModel, Field, PrivateAttr
+    from pydantic import Field
+
+    from poulet_py.config import BaseClass
 except ImportError as e:
     raise ImportError("""
 Missing 'triggers' module. Install options:
@@ -11,13 +14,11 @@ Missing 'triggers' module. Install options:
 """) from e
 
 
-class BaseTrigger(BaseModel, ABC):
+class BaseTrigger(BaseClass):
     """Abstract base class for trigger devices."""
 
     name: str = Field(default="", description="Name of the trigger device")
     timeout: float | None = Field(default=None, description="Timeout in seconds for waiting")
-
-    _is_open: bool = PrivateAttr(default=False)
 
     @abstractmethod
     def _init(self) -> None: ...
@@ -28,17 +29,14 @@ class BaseTrigger(BaseModel, ABC):
     @abstractmethod
     def _wait(self) -> bool: ...
 
-    def model_post_init(self, __context):
+    def model_post_init(self, context: Any, /) -> None:
         self._init()
 
     def wait(self) -> bool:
         return self._wait()
 
-    def close(self):
+    def open(self) -> None:
+        pass
+
+    def close(self) -> None:
         self._close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close()

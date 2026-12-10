@@ -1,13 +1,11 @@
-from abc import abstractmethod
-
 try:
+    from abc import abstractmethod
     from multiprocessing import Event, get_context
     from multiprocessing.context import SpawnProcess
     from multiprocessing.queues import Queue
     from multiprocessing.synchronize import Event as TypeEvent
     from time import monotonic_ns
-    from types import TracebackType
-    from typing import Any, Literal, Self
+    from typing import Any, Literal
 
     from darkdetect import isDark
     from dearpygui.dearpygui import (
@@ -58,20 +56,16 @@ try:
     )
     from numpy import (
         argsort,
-        asarray,
-        column_stack,
         concatenate,
         diff,
-        empty,
-        isfinite,
-        nan,
         ndarray,
     )
-    from pydantic import BaseModel, Field, PrivateAttr
+    from pydantic import Field, PrivateAttr
     from screeninfo import ScreenInfoError, get_monitors
     from screeninfo.common import Monitor
 
     from poulet_py import LOGGER
+    from poulet_py.config import BaseClass
 
 except ImportError as e:
     raise ImportError("""
@@ -154,7 +148,7 @@ def _global_theme(dark: bool) -> int:
     return th
 
 
-class BaseVisualizer(BaseModel):
+class BaseVisualizer(BaseClass):
     title: str = Field(default="Visualizer")
     max_data_points: int = Field(
         default=2000, ge=16, description="Display points per trace per duration"
@@ -215,10 +209,6 @@ class BaseVisualizer(BaseModel):
             self._size = self.size
 
         self._dark = self.theme == "dark" or (self.theme == "auto" and bool(isDark()))
-
-    @property
-    def is_open(self) -> bool:
-        return self._active and not self._stop.is_set()
 
     @abstractmethod
     def _normalize(self, name: str, arr: Any) -> ndarray[Any, Any] | None:
@@ -439,18 +429,6 @@ class BaseVisualizer(BaseModel):
                 except Exception:
                     LOGGER.exception("destroy_context() failed")
             self._ready.set()  # never leave open() waiting
-
-    def __enter__(self) -> Self:
-        self.open()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
 
 def _visualizer_process(visualizer: BaseVisualizer) -> None:
