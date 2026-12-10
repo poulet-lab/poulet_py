@@ -349,7 +349,7 @@ class _NIOutputTask(_NIChannelTask):
             if isinstance(ch, NIAnalogOutputChannel):
                 res.append(min(max(0.0, ch.min_val), ch.max_val))
             elif isinstance(ch, NIDigitalOutputChannel):
-                res.append(0)
+                res.append(False)
 
         return res
 
