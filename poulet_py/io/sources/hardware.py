@@ -36,6 +36,8 @@ class HardwareSource(BaseSource):
                 self.device.start_stimulus(st)
 
                 if self.device.acquisition_type == AcquisitionType.FINITE:
+                    self.device.start_capture()
+
                     while self.device.stimulus_running:
                         sample = self.device.read_sample()
 
@@ -46,6 +48,8 @@ class HardwareSource(BaseSource):
                             continue
 
                         self._write_samples(sample)
+
+                    self.device.stop_capture()
         else:
             precise_sleep(self._max_stimulus_duration_ms / 1000.0)
 

@@ -87,7 +87,6 @@ class TCS(BaseHardware, BaseStimulator):
     _pending_lock: Lock = PrivateAttr(default_factory=Lock)
     _pending: list[_PendingRequest] = PrivateAttr(default_factory=list)
 
-    _capturing: Event = PrivateAttr(default_factory=Event)
     _capture_queue: SimpleQueue[tuple[int, ndarray]] = PrivateAttr(default_factory=SimpleQueue)
 
     def info(self) -> str:
@@ -185,10 +184,9 @@ class TCS(BaseHardware, BaseStimulator):
 
     def _start_capture(self) -> None:
         self._capture_queue = SimpleQueue()
-        self._capturing.set()
 
     def _stop_capture(self) -> None:
-        self._capturing.clear()
+        pass
 
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         try:
@@ -278,7 +276,7 @@ class TCS(BaseHardware, BaseStimulator):
         if self._pending:
             self._dispatch_response(line, timestamp)
 
-        if not self._capturing.is_set():
+        if not self._is_capturing:
             return
 
         values = self._FLOAT_RE.findall(line)

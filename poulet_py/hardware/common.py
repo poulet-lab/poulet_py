@@ -38,6 +38,7 @@ class BaseHardware(BaseClass, ABC):
     _buffer_needle: int = PrivateAttr(default=0)
     _buffer: ndarray = PrivateAttr()
 
+    _is_capturing: bool = PrivateAttr(default=False)
     _acquisition_thread: Thread = PrivateAttr()
     _stop_acquisition_event: Event = PrivateAttr(default_factory=Event)
     _acquisition_condition: Condition = PrivateAttr(default_factory=Condition)
@@ -62,8 +63,8 @@ class BaseHardware(BaseClass, ABC):
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None: ...
 
     @property
-    def is_open(self) -> bool:
-        return self._is_open
+    def is_capturing(self) -> bool:
+        return self._is_capturing
 
     def open(self) -> None:
         if self._is_open:
@@ -76,7 +77,7 @@ class BaseHardware(BaseClass, ABC):
             self._set_buffer()
 
             if self.acquisition_type == AcquisitionType.CONTINUOUS:
-                self._start_capture()
+                self.start_capture()
                 self._start_acquisition_thread()
         except Exception as e:
             self.close()
@@ -94,21 +95,32 @@ class BaseHardware(BaseClass, ABC):
         try:
             if self.acquisition_type == AcquisitionType.CONTINUOUS:
                 self._stop_acquisition_thread()
-                self._stop_capture()
+                self.stop_capture()
         finally:
             self._close()
             self._release_buffer()
+
+    def start_capture(self) -> None:
+        if self._is_capturing:
+            return
+
+        self._ensure_open()
+        self._start_capture()
+        self._is_capturing = True
+
+    def stop_capture(self) -> None:
+        if not self._is_capturing:
+            return
+
+        self._is_capturing = False
+        self._ensure_open()
+        self._stop_capture()
 
     def read_sample(self, timeout: float | None = None) -> ndarray | None:
         self._ensure_open()
 
         if self.acquisition_type == AcquisitionType.FINITE:
-            self._start_capture()
-            try:
-                item = self._acquire_samples()
-            finally:
-                self._stop_capture()
-
+            item = self._acquire_samples()
             if item is not None:
                 self._samples_to_buffer(item[1], item[0])
 
@@ -129,6 +141,7 @@ class BaseHardware(BaseClass, ABC):
 
     def read_many_sample(self, data: ndarray, n: int = -1, timeout: float = -1) -> int:
         self._ensure_open()
+        self._ensure_capturing()
 
         deadline = monotonic_ns() + int(timeout * 1e9) if timeout >= 0 else None
 
@@ -140,17 +153,13 @@ class BaseHardware(BaseClass, ABC):
                 )
 
             acquired = 0
-            self._start_capture()
-            try:
-                while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
-                    item = self._acquire_samples()
-                    if item is None:
-                        break
+            while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
+                item = self._acquire_samples()
+                if item is None:
+                    break
 
-                    self._samples_to_buffer(item[1], item[0])
-                    acquired += 1
-            finally:
-                self._stop_capture()
+                self._samples_to_buffer(item[1], item[0])
+                acquired += 1
 
         elif self.acquisition_type == AcquisitionType.CONTINUOUS:
             need = min(n if n > 0 else (1 if timeout >= 0 else 0), self.buffer_size - 1)
@@ -191,6 +200,12 @@ class BaseHardware(BaseClass, ABC):
             self._buffer_needle = needle + count
 
             return count
+
+    def _ensure_capturing(self) -> None:
+        if not self._is_capturing:
+            raise RuntimeError(
+                f"{type(self).__name__} is not capturing, use start_capture before read_sample"
+            )
 
     def _set_buffer(self) -> None:
         spec = self._get_sample_spec()

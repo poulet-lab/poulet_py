@@ -113,7 +113,6 @@ class GenieCamera(BaseHardware):
 
     _is_color: bool = PrivateAttr(default=False)
     _resolution: tuple[int, int] = PrivateAttr()
-    _capturing: bool = PrivateAttr(default=False)
 
     @staticmethod
     def get_available_devices(interface_ip: str = "", timeout: float = 2.0) -> list[DeviceInfo]:
@@ -160,10 +159,7 @@ class GenieCamera(BaseHardware):
     def _close(self) -> None:
         if hasattr(self, "_client"):
             with suppress(GVCPError, OSError):
-                self._stop_capture()
                 self._write(Reg.ACQUISITION_ABORT, 1)
-
-        self._capturing = False
 
         if hasattr(self, "_receiver"):
             with suppress(Exception):
@@ -419,22 +415,14 @@ class GenieCamera(BaseHardware):
         self._write(Reg.SC_PACKET_DELAY, self.packet_delay)
 
     def _start_capture(self) -> None:
-        if self._capturing:
-            return
-
         if self.acquisition_type == AcquisitionType.FINITE:
             self._receiver.stop()
             self._receiver.flush()
             self._receiver.start()
 
         self._write(Reg.ACQUISITION_START, 1)
-        self._capturing = True
 
     def _stop_capture(self) -> None:
-        if not self._capturing:
-            return
-
-        self._capturing = False
         self._write(Reg.ACQUISITION_STOP, 1)
 
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
