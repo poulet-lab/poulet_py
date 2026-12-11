@@ -42,7 +42,6 @@ class BaseHardware(BaseClass, ABC):
     _acquisition_thread: Thread = PrivateAttr()
     _stop_acquisition_event: Event = PrivateAttr(default_factory=Event)
     _acquisition_condition: Condition = PrivateAttr(default_factory=Condition)
-    _wake_at: int = PrivateAttr(1)
 
     @abstractmethod
     def _get_sample_spec(self) -> SAMPLE_SPEC: ...
@@ -87,8 +86,6 @@ class BaseHardware(BaseClass, ABC):
         if not self._is_open:
             return
 
-        self._is_open = False
-
         with self._acquisition_condition:
             self._acquisition_condition.notify_all()
 
@@ -99,6 +96,7 @@ class BaseHardware(BaseClass, ABC):
         finally:
             self._close()
             self._release_buffer()
+            self._is_open = False
 
     def start_capture(self) -> None:
         if self._is_capturing:
@@ -162,40 +160,31 @@ class BaseHardware(BaseClass, ABC):
                 acquired += 1
 
         elif self.acquisition_type == AcquisitionType.CONTINUOUS:
-            need = min(n if n > 0 else (1 if timeout >= 0 else 0), self.buffer_size - 1)
+            need = n if n > 0 else self.buffer_size
+            need = min(need, self.buffer_size, len(data))
+
             with self._acquisition_condition:
-                self._wake_at = max(need, 1)
+                self._wait_for_samples(need, timeout if timeout >= 0 else None)
                 self._acquisition_condition.wait_for(
                     lambda: not self._is_open or self._buffer_idx - self._buffer_needle >= need,
                     timeout=timeout if timeout >= 0 else None,
                 )
 
         with self._acquisition_condition:
-            avail = self._buffer_idx - self._buffer_needle
-            if avail <= 0:
-                return 0
+            needle = max(self._buffer_needle, self._buffer_idx - self.buffer_size)
+            count = min(self._buffer_idx - needle, len(data))
+            if n >= 0:
+                count = min(count, n)
 
-            count = avail if n < 0 else min(avail, n)
-
-            size = self.buffer_size
-            buffer = self._buffer
-            needle = self._buffer_needle
-
-            if count > size:
-                needle = self._buffer_idx - size
-                count = size
-
-            count: int = min(count, len(data))
-
-            start = needle % size
+            start = needle % self.buffer_size
             end = start + count
 
-            if end <= size:
-                data[:count] = buffer[start:end]
+            if end <= self.buffer_size:
+                data[:count] = self._buffer[start:end]
             else:
-                first = size - start
-                data[:first] = buffer[start:]
-                data[first:count] = buffer[: count - first]
+                first = self.buffer_size - start
+                data[:first] = self._buffer[start:]
+                data[first:count] = self._buffer[: count - first]
 
             self._buffer_needle = needle + count
 
@@ -248,9 +237,14 @@ class BaseHardware(BaseClass, ABC):
                     self._buffer[:remainder]["timestamp"] = timestamp[split:]
 
             self._buffer_idx += n
-            # TODO
-            if self._buffer_idx - self._buffer_needle >= self._wake_at:
-                self._acquisition_condition.notify()
+            self._acquisition_condition.notify_all()
+
+    def _wait_for_samples(self, need: int, timeout: float | None) -> None:
+        self._acquisition_condition.wait_for(
+            lambda: not self._is_open or self._buffer_idx - self._buffer_needle >= need,
+            timeout,
+        )
+        self._ensure_open()
 
     def _start_acquisition_thread(self) -> None:
         try:
