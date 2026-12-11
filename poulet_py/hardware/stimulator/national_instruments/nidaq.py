@@ -49,7 +49,6 @@ class NIDaQ(BaseHardware, BaseStimulator):
     _write_tasks: list[_NIOutputTask] = PrivateAttr(default_factory=list)
     _active_outputs: list[_NIOutputTask] = PrivateAttr(default_factory=list)
 
-    _capturing: bool = PrivateAttr(default=False)
     _internal_buffer: ndarray = PrivateAttr()
     _ts_buffer: ndarray = PrivateAttr()
 
@@ -109,22 +108,16 @@ class NIDaQ(BaseHardware, BaseStimulator):
         self._release_internal_buffer()
 
     def _start_capture(self) -> None:
-        if self._capturing:
-            return
-
         for t in self._read_tasks:
             t._start()
 
         self._read_clock_task._start()
-        self._capturing = True
 
     def _stop_capture(self) -> None:
         self._read_clock_task._stop()
 
         for t in self._read_tasks:
             t._stop()
-
-        self._capturing = False
 
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None:
         ts = []
