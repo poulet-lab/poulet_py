@@ -143,7 +143,6 @@ class NIDaQ(BaseHardware, BaseStimulator):
         return timestamp, self._internal_buffer[:got]
 
     def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
-        # TODO task specific stimulus
         if not any(t._accepts(stimulus) for t in self._write_tasks):
             return None
 
@@ -165,7 +164,7 @@ class NIDaQ(BaseHardware, BaseStimulator):
         finally:
             self._halt_outputs()
 
-    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:  # noqa: ARG002
+    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
         self._halt_outputs()
 
     def _create_clocks(self) -> None:

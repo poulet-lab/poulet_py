@@ -195,7 +195,7 @@ class BaseVisualizer(BaseClass):
     _dropped: int = PrivateAttr(default=0)
     _last_drop_log: float = PrivateAttr(default=0.0)
 
-    def model_post_init(self, context: Any, /) -> None:  # noqa: ARG002
+    def model_post_init(self, context: Any, /) -> None:
         if self.size == "auto":
             try:
                 monitors: list[Monitor] = get_monitors()

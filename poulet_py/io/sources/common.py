@@ -96,7 +96,7 @@ class BaseSource(BaseClass):
 
     @property
     def has_crashed(self) -> bool:
-        if self._is_open and self._stop_thread.is_set():
+        if (self._is_open and self._stop_thread.is_set()) or self._error is not None:
             return True
         return False
 

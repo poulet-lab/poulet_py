@@ -1,7 +1,7 @@
 try:
     from abc import abstractmethod
     from collections.abc import Sequence
-    from typing import Any, Generic, TypeVar
+    from typing import Any
 
     from numpy import (
         arange,
@@ -21,6 +21,7 @@ try:
     from numpy.typing import NDArray
     from pydantic import Field
 
+    from poulet_py.hardware.stimulator.national_instruments.tasks import _NIOutputTask
     from poulet_py.stimulus import BaseStimulus
 
 except ImportError as e:
@@ -33,6 +34,8 @@ Missing 'stim' module. Install options:
 
 
 class _NIBaseStimulus(BaseStimulus):
+    run_on_task: type[_NIOutputTask] | None = Field(default=None)
+
     def build(self, rate: float) -> NDArray:
         if rate <= 0:
             raise ValueError(f"{type(self).__name__} Sampling rate must be positive")
@@ -227,11 +230,11 @@ class NIPulseTrainDigitalStimulus(NIDigitalBaseStimulus):
         return y
 
 
-T = TypeVar("T", bound=NIAnalogBaseStimulus | NIDigitalBaseStimulus)
+type NIStimulusBound = NIAnalogBaseStimulus | NIDigitalBaseStimulus
 
 
-class NICompositeStimulus(BaseStimulus, Generic[T]):
-    stimuli: Sequence[T] = Field(...)
+class NICompositeStimulus[NIStimulusType: NIStimulusBound](_NIBaseStimulus):
+    stimuli: Sequence[NIStimulusType] = Field(...)
 
     def model_post_init(self, context: Any, /) -> None:
         for stim in self.stimuli:

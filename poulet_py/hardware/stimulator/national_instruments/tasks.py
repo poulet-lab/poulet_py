@@ -37,6 +37,7 @@ try:
         NICompositeStimulus,
         NIDigitalBaseStimulus,
     )
+    from poulet_py.stimulus.nidaq import _NIBaseStimulus
 except ImportError as e:
     raise ImportError("""
 Missing 'nidaq' module. Install options:
@@ -186,8 +187,11 @@ class _NIClockedTask(_NIBaseTask, ABC):
         )
 
 
-class _NIChannelTask(_NIClockedTask):
-    channels: Sequence[_NIBaseChannel]
+type NIChannelBound = _NIBaseChannel
+
+
+class _NIChannelTask[NIChannelT: NIChannelBound](_NIClockedTask):
+    channels: Sequence[NIChannelT]
 
     @property
     def n_channels(self) -> int:
@@ -198,10 +202,13 @@ class _NIChannelTask(_NIClockedTask):
         return [ch.name for ch in self.channels]
 
 
-class _NIInputTask(_NIChannelTask):
+type ReaderBound = ChannelReaderBase
+
+
+class _NIInputTask[NIChannelT: NIChannelBound, NIReaderT: ReaderBound](_NIChannelTask[NIChannelT]):
     DTYPE: ClassVar[str]
 
-    _reader: ChannelReaderBase = PrivateAttr()
+    _reader: NIReaderT = PrivateAttr()
     _raw: ndarray = PrivateAttr()
 
     @property
@@ -240,7 +247,7 @@ class _NIInputTask(_NIChannelTask):
         return got
 
 
-class NIAnalogInputTask(_NIInputTask, ABC):
+class NIAnalogInputTask(_NIInputTask[NIAnalogInputChannel, AnalogMultiChannelReader]):
     DTYPE: ClassVar[str] = "float64"
 
     channels: Sequence[NIAnalogInputChannel] = Field(
@@ -271,7 +278,7 @@ class NIAnalogInputTask(_NIInputTask, ABC):
         return self._reader.read_many_sample(r, number_of_samples_per_channel=n, timeout=timeout)
 
 
-class NIDigitalInputTask(_NIInputTask):
+class NIDigitalInputTask(_NIInputTask[NIDigitalInputChannel, DigitalMultiChannelReader]):
     DTYPE: ClassVar[str] = "uint32"
 
     channels: Sequence[NIDigitalInputChannel] = Field(
@@ -304,33 +311,28 @@ class NIDigitalInputTask(_NIInputTask):
         )
 
 
-class _NIOutputTask(_NIChannelTask):
-    STIMULUS_TYPES: ClassVar[
-        tuple[
-            NIAnalogBaseStimulus
-            | NIDigitalBaseStimulus
-            | NICompositeStimulus[NIAnalogBaseStimulus]
-            | NICompositeStimulus[NIDigitalBaseStimulus],
-            ...,
-        ]
-    ] = ()
+type WriterBound = ChannelWriterBase
 
-    _writer: ChannelWriterBase = PrivateAttr()
+
+class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChannelTask[NIChannelT]):
+    STIMULUS_TYPES: ClassVar[tuple[type[_NIBaseStimulus], ...]] = ()
+
+    _writer: NIWriterT = PrivateAttr()
 
     @abstractmethod
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None: ...
 
     def _accepts(self, stimulus: BaseStimulus) -> bool:
-        non_composite: tuple[NIAnalogBaseStimulus | NIDigitalBaseStimulus, ...] = tuple(
-            t for t in self.STIMULUS_TYPES if not isinstance(t, NICompositeStimulus)
-        )
+        if not isinstance(stimulus, _NIBaseStimulus):
+            return False
 
-        if isinstance(stimulus, NICompositeStimulus) and isinstance(
-            stimulus.stimuli[0], non_composite
-        ):
-            return True
+        if stimulus.run_on_task is not None and isinstance(self, stimulus.run_on_task):
+            return False
 
-        return isinstance(stimulus, non_composite)
+        if isinstance(stimulus, NICompositeStimulus):
+            return bool(stimulus.stimuli) and all(self._accepts(s) for s in stimulus.stimuli)
+
+        return isinstance(stimulus, self.STIMULUS_TYPES)
 
     def _prepare(self, stimulus: BaseStimulus) -> int:
         if self._task is None:
@@ -365,7 +367,7 @@ class _NIOutputTask(_NIChannelTask):
         self._task.stop()
 
 
-class NIAnalogOutputTask(_NIOutputTask):
+class NIAnalogOutputTask(_NIOutputTask[NIAnalogOutputChannel, AnalogMultiChannelWriter]):
     STIMULUS_TYPES = (NIAnalogBaseStimulus, NICompositeStimulus[NIAnalogBaseStimulus])
 
     channels: Sequence[NIAnalogOutputChannel] = Field(
@@ -396,7 +398,7 @@ class NIAnalogOutputTask(_NIOutputTask):
         self._writer.write_many_sample(data, timeout=timeout)
 
 
-class NIDigitalOutputTask(_NIOutputTask):
+class NIDigitalOutputTask(_NIOutputTask[NIDigitalOutputChannel, DigitalMultiChannelWriter]):
     STIMULUS_TYPES = (NIDigitalBaseStimulus, NICompositeStimulus[NIDigitalBaseStimulus])
 
     channels: Sequence[NIDigitalOutputChannel] = Field(

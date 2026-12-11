@@ -243,7 +243,6 @@ class Session(BaseClass):
 
                     for s in self.sources:
                         if s.has_crashed:
-                            # TODO gracefully close the rest
                             raise RuntimeError(f"Source {s.name} has crashed, Stopping Experiment")
 
                         s.fire(current_trial.stimuli)

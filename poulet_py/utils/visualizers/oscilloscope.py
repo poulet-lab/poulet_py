@@ -113,7 +113,7 @@ class Trace(BaseModel):
     _bounds: tuple[float, float] | None = PrivateAttr(default=None)
     _hi: float = PrivateAttr(default=float("-inf"))
 
-    def model_post_init(self, context: Any, /) -> None:  # noqa: ARG002
+    def model_post_init(self, context: Any, /) -> None:
         n = self.n_bins
         self._bin_w = self.duration / n
         self._gid = full(n, _INVALID, dtype="int64")
@@ -242,7 +242,7 @@ class SeriesPanel(BaseModel):
     def follows_y(self) -> bool:
         return self._follow_y
 
-    def model_post_init(self, context: Any, /) -> None:  # noqa: ARG002
+    def model_post_init(self, context: Any, /) -> None:
         self._plot = add_plot(
             label=self.name,
             parent=self.parent,
@@ -459,7 +459,7 @@ class Oscilloscope(BaseClass):
     _dropped: int = PrivateAttr(default=0)
     _last_drop_log: float = PrivateAttr(default=0.0)
 
-    def model_post_init(self, context: Any, /) -> None:  # noqa: ARG002
+    def model_post_init(self, context: Any, /) -> None:
         if self.size == "auto":
             try:
                 monitors: list[Monitor] = get_monitors()
