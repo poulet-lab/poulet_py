@@ -30,9 +30,9 @@ class HDFSink(BaseSink):
     )
 
     _h5file: File = PrivateAttr()
-    _sources: dict = PrivateAttr(default_factory=dict)
+    _sources: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
 
-    def _open(self):
+    def _open(self) -> None:
         path = Path(self.file)
 
         if path.exists():
@@ -41,10 +41,10 @@ class HDFSink(BaseSink):
         self._h5file = File(self.file, "w", libver="latest")
         self._write_meta(self._h5file, self.meta)
 
-    def _close(self):
+    def _close(self) -> None:
         if self._h5file:
             for src in self._sources.values():
-                if src["dataset"]:
+                if src["dataset"] is not None:
                     size = src["size"]
                     src["dataset"].resize((size, *src["fixed_shape"]))
 
@@ -54,11 +54,11 @@ class HDFSink(BaseSink):
 
         self._sources.clear()
 
-    def _write_meta(self, part: File | Group | Dataset, meta: dict[str, Any]):
+    def _write_meta(self, part: File | Group | Dataset, meta: dict[str, Any]) -> None:
         for k, v in meta.items():
             part.attrs[k] = dumps(v)
 
-    def _init_source(self, event: SinkEvent):
+    def _init_source(self, event: SinkEvent) -> None:
         name = event.name
         if name in self._sources:
             return
@@ -71,7 +71,7 @@ class HDFSink(BaseSink):
             "meta": event.meta,
         }
 
-    def _init_dataset(self, src_name: str, array: ndarray):
+    def _init_dataset(self, src_name: str, array: ndarray) -> None:
         src = self._sources[src_name]
 
         if src["dataset"] is not None:
@@ -102,7 +102,7 @@ class HDFSink(BaseSink):
         src["capacity"] = initial_capacity
         src["fixed_shape"] = fixed_shape
 
-    def _grow_if_needed(self, src, append_len):
+    def _grow_if_needed(self, src: dict[str, Any], append_len: int) -> None:
         required = src["size"] + append_len
         if required <= src["capacity"]:
             return
@@ -113,7 +113,7 @@ class HDFSink(BaseSink):
         src["dataset"].resize(new_shape)
         src["capacity"] = new_capacity
 
-    def _on_event(self, event: BaseEvent):
+    def _on_event(self, event: BaseEvent) -> None:
         if isinstance(event, SinkEvent):
             name = event.name
             self._init_source(event)

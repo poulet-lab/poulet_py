@@ -117,7 +117,8 @@ class _NIClockTask(_NIBaseTask):
     active_edge: Edge = Field(default=Edge.RISING)
     samps_per_chan: int = Field(
         ...,
-        description="Number of samples per channel. On continuous sampling defines the buffer size.",
+        description="Number of samples per channel. "
+        "On continuous sampling defines the buffer size.",
     )
     acquisition_type: AcquisitionType = Field(
         AcquisitionType.FINITE, description="The acquisition type (FINITE or CONTINUOUS)."

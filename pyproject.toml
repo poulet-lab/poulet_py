@@ -218,7 +218,7 @@ select = [
   "YTT",
   "I",
 ]
-ignore = ["ISC001", "EM101", "EM102"]
+ignore = ["ISC001", "EM101", "EM102", "ARG002"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["E402"]

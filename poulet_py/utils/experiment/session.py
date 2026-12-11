@@ -6,7 +6,7 @@ try:
     from typing import Literal, Self
 
     from prompt_toolkit import HTML
-    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.patch_stdout import patch_stdout
     from prompt_toolkit.shortcuts.progress_bar import ProgressBar
@@ -49,7 +49,7 @@ class Session(BaseClass):
     block_order: Literal["random", "sequential"] = Field(
         default="sequential", description="Order of blocks"
     )
-    max_concecutive: int | None = Field(default=None, description="Max concecutive same trials")
+    max_consecutive: int | None = Field(default=None, description="Max consecutive same trials")
     isi: int | Sequence[int] = Field(default=0, description="Inter-stimulus interval")
 
     sources: Sequence[BaseSource] = Field(..., description="Sources for the stimulator")
@@ -226,7 +226,8 @@ class Session(BaseClass):
                     if block.trigger and not block.trigger.wait():
                         if block.trigger_policy == "skip":
                             LOGGER.warning(
-                                f"Trigger failed for trial {current_trial.name} in block {block.name}, skipping trial."
+                                f"Trigger failed for trial {current_trial.name} "
+                                f"in block {block.name}, skipping trial."
                             )
                             continue
 
@@ -234,7 +235,8 @@ class Session(BaseClass):
                             f"Trigger failed for trial {current_trial.name} in block {block.name}"
                         )
 
-                    current_trial.isi = self.get_isi(current_trial.isi or block.isi or self.isi)
+                    isi = self.get_isi(current_trial.isi or block.isi or self.isi)
+                    current_trial = current_trial.model_copy(update={"isi": isi})
 
                     trial_info = current_trial.model_dump(serialize_as_any=True)
                     LOGGER.info("Trial %d: %s", trial_idx, trial_info)
@@ -243,12 +245,13 @@ class Session(BaseClass):
                         if s.has_crashed:
                             # TODO gracefully close the rest
                             raise RuntimeError(f"Source {s.name} has crashed, Stopping Experiment")
+
                         s.fire(current_trial.stimuli)
 
                     for s in self.sources:
                         s.wait()
 
-                    precise_sleep(current_trial.isi / 1000.0)
+                    precise_sleep(isi / 1000.0)
                     self._monitor_control()
                     self._wait_paused()
 
@@ -266,19 +269,20 @@ class Session(BaseClass):
             status = "Paused"
 
         return HTML(
-            f"<b>Stimulator:</b> {self.name} | <b>Status:</b> {status} | <b>Shortcuts:</b> {shortcuts}"
+            f"<b>Stimulator:</b> {self.name} | <b>Status:</b> {status} "
+            f"| <b>Shortcuts:</b> {shortcuts}"
         )
 
     def _create_key_bindings(self) -> KeyBindings:
         kb = KeyBindings()
 
         @kb.add(Keys.Enter, eager=True)
-        def _(event) -> None:
+        def _(_event: KeyPressEvent) -> None:
             if not self._started.is_set():
                 self._started.set()
 
         @kb.add(Keys.Escape, eager=True)
-        def _(event) -> None:
+        def _(_event: KeyPressEvent) -> None:
             if self._started.is_set():
                 if self._paused.is_set():
                     self._paused.clear()
@@ -286,7 +290,7 @@ class Session(BaseClass):
                     self._paused.set()
 
         @kb.add(Keys.ControlX, eager=True)
-        def _(event) -> None:
+        def _(_event: KeyPressEvent) -> None:
             self._aborted.set()
 
         return kb
@@ -309,7 +313,7 @@ class Session(BaseClass):
                     block.trials,
                     block.trial_repetitions,
                     mode=block.trial_order,
-                    max_consecutive=self.max_concecutive or block.max_concecutive,
+                    max_consecutive=self.max_consecutive or block.max_consecutive,
                 ),
             )
             for block in blocks

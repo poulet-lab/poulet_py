@@ -5,7 +5,7 @@ try:
     from re import compile as regex_compile
     from threading import Event, Lock, RLock
     from time import monotonic_ns
-    from typing import Literal
+    from typing import Any, Literal
 
     from numpy import array, ndarray, newaxis
     from pydantic import BaseModel, Field, PrivateAttr
@@ -47,7 +47,7 @@ class _TCSProtocol(Packetizer):
         self._on_line(packet, monotonic_ns())
 
     def connection_lost(self, exc: BaseException | None) -> None:
-        self.transport = None
+        self.transport: Any = None
         self._on_lost(exc)
 
 
@@ -164,7 +164,6 @@ class TCS(BaseHardware, BaseStimulator):
 
     def _open(self) -> None:
         self._open_serial()
-        self._start_stimulus_thread()
         self._apply_settings()
 
         if self.init in ("reset", "all"):
@@ -176,8 +175,6 @@ class TCS(BaseHardware, BaseStimulator):
 
     def _close(self) -> None:
         BaseStimulator._close(self)
-
-        self._stop_stimulus_thread()
         self._close_serial()
 
     def _get_sample_spec(self) -> SAMPLE_SPEC:
@@ -215,21 +212,32 @@ class TCS(BaseHardware, BaseStimulator):
 
         return stimulus
 
-    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
         with self._cmd_lock:
             for command in stimulus.build():
                 self._write(command)
 
-        self.execute_command(TCSCommand.TRIGGER_STIMULATION)
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        if stimulus.interrupted:
+            return
 
-        if self.beep:
-            self.execute_command(TCSCommand.BUZZER, min(999, stimulus.duration // 10), 44)
+        completed = False
+        try:
+            self.execute_command(TCSCommand.TRIGGER_STIMULATION)
 
-        self.execute_command(
-            TCSCommand.TRIGGER_CHANNEL_DURATION,
-            self.trigger_out_channel,
-            max(1, min(999, stimulus.duration // 10)),
-        )
+            if self.beep:
+                self.execute_command(TCSCommand.BUZZER, min(999, stimulus.duration // 10), 44)
+
+            self.execute_command(
+                TCSCommand.TRIGGER_CHANNEL_DURATION,
+                self.trigger_out_channel,
+                max(1, min(999, stimulus.duration // 10)),
+            )
+
+            completed = not stimulus.wait_phase_end()
+        finally:
+            if not completed:
+                self._halt_stimulus()
 
     def _open_serial(self) -> None:
         try:
@@ -318,3 +326,7 @@ class TCS(BaseHardware, BaseStimulator):
 
         LOGGER.warning(f"{type(self).__name__} Device response timed out")
         return None
+
+    def _halt_stimulus(self) -> None:
+        with self._cmd_lock:
+            self._write(TCSCommand.HALT_STIMULATION.format())

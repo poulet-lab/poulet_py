@@ -34,7 +34,7 @@ except ImportError:
     from numpy import floating, integer, ndarray
 
     class JEncoder(JSONEncoder):
-        def default(self, o):
+        def default(self, o: Any) -> Any:
             if isinstance(o, ndarray):
                 return o.tolist()
             if isinstance(o, integer):

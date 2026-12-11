@@ -28,7 +28,7 @@ class BaseSource(BaseClass):
         default="all", description="List of stimuli to fire on, or 'all' for all stimuli"
     )
     buffer_size: int = Field(default=100, description="Size of the circular buffer", ge=1)
-    convertion_callback: (
+    conversion_callback: (
         Callable[
             [
                 ndarray
@@ -177,7 +177,8 @@ class BaseSource(BaseClass):
             if n > self.buffer_size:
                 new_size = int(n * 1.5)
                 LOGGER.warning(
-                    f"{type(self).__name__} Incoming batch size ({n}) exceeds buffer_size ({self.buffer_size}). "
+                    f"{type(self).__name__} Incoming batch size ({n}) "
+                    f"exceeds buffer_size ({self.buffer_size}). "
                     f"Automatically expanding circular buffer to {new_size} to prevent data loss."
                 )
                 spec = self._get_sample_spec()
@@ -224,10 +225,10 @@ class BaseSource(BaseClass):
         self,
         sample: tuple[str | int | float | bool | bytes, ...] | dict[str, str | int | float | bool],
     ) -> None:
-        if self.convertion_callback is not None:
-            s = self.convertion_callback(sample)
+        if self.conversion_callback is not None:
+            s = self.conversion_callback(sample)
             if isinstance(s, ndarray):
-                raise ValueError("convertion_callback must return a tuple or dict, not an ndarray")
+                raise ValueError("conversion_callback must return a tuple or dict, not an ndarray")
             sample = s
 
         if self.data_integrity_callback is not None:
@@ -253,10 +254,10 @@ class BaseSource(BaseClass):
         if n == 0:
             return
 
-        if self.convertion_callback is not None:
-            s = self.convertion_callback(samples)
+        if self.conversion_callback is not None:
+            s = self.conversion_callback(samples)
             if not isinstance(s, ndarray):
-                raise ValueError("convertion_callback must return an ndarray when given an ndarray")
+                raise ValueError("conversion_callback must return an ndarray when given an ndarray")
             samples = s
 
         if self.data_integrity_callback is not None:

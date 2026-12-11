@@ -1,5 +1,5 @@
 try:
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
     from inspect import stack
     from os import chdir
     from pathlib import Path
@@ -55,9 +55,7 @@ def sanitize_path(path: Path | str, *, add_timestamp: bool = False) -> Path:
             sanitized_parts.append(sub(r"[^\w\.\-]", "_", part).lower())
     # Add timestamp if requested
     if add_timestamp:
-        sanitized_parts[-1] = (
-            f"{datetime.now(timezone.utc).strftime('%Y%m%d')}_{sanitized_parts[-1]}"
-        )
+        sanitized_parts[-1] = f"{datetime.now(UTC).strftime('%Y%m%d')}_{sanitized_parts[-1]}"
 
     return Path(*sanitized_parts)
 

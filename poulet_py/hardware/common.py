@@ -288,18 +288,28 @@ class BaseStimulator(BaseClass):
     _shutdown: Event = PrivateAttr(default_factory=Event)
     _thread: Thread | None = PrivateAttr(default=None)
 
-    @abstractmethod
-    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Called at onset. Drive the output; return at offset or when stim.stopped."""
+    @property
+    def stimulus_running(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.running
 
     def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
         "Optional stimulus validation"
         return stimulus
 
-    @property
-    def stimulus_running(self) -> bool:
-        stim = self._stimulus
-        return stim is not None and stim.is_running
+    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Optional. Runs in the caller's thread after the busy check and before start(),
+        so slow work (building/loading waveforms) doesn't consume pre_delay."""
+
+    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Optional. Runs on the worker after every run (finished, stopped, failed) and
+        after a failed _prepare_stimulus. Must be idempotent."""
+
+    @abstractmethod
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Drive the output from stimulus.output_position_ms. Return at offset or as
+        soon as stimulus.interrupted, always leaving the output off. May be called
+        several times per run (after resume or restart)."""
 
     def open(self) -> None:
         if self._is_open:
@@ -315,6 +325,67 @@ class BaseStimulator(BaseClass):
         self._is_open = False
         self._close()
 
+    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
+        self._ensure_open()
+
+        st = self._validate_stimulus(stimulus)
+        if st is None:
+            return
+
+        with self._lock:
+            if self.stimulus_running:
+                raise RuntimeError(f"{type(self).__name__} Stimulus already running")
+
+            try:
+                self._prepare_stimulus(st)
+            except BaseException:
+                self._cleanup_stimulus(st)
+                raise
+
+            st.start()
+            self._stimulus = st
+            self._wake.set()
+
+        if wait:
+            self.wait_stimulus()
+
+    def stop_stimulus(self, timeout: float | None = None) -> None:
+        stimulus = self._stimulus
+        if stimulus is None or not stimulus.running:
+            return
+
+        stimulus.stop()
+
+        if not stimulus.wait_finished(timeout):
+            LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
+
+    def wait_stimulus(self, timeout: float | None = None) -> bool:
+        stimulus = self._stimulus
+        if stimulus is None:
+            return True
+
+        finished = stimulus.wait_finished(timeout)
+        if finished:
+            self._raise_pending_error()
+
+        return finished
+
+    def pause_stimulus(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.pause()
+
+    def resume_stimulus(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.resume()
+
+    def restart_stimulus(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.restart()
+
+    def delay_stimulus(self, ms: int) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.delay(ms)
+
     def _open(self) -> None:
         try:
             self._start_stimulus_thread()
@@ -325,58 +396,6 @@ class BaseStimulator(BaseClass):
     def _close(self) -> None:
         self.stop_stimulus(timeout=5.0)
         self._stop_stimulus_thread()
-
-    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Optional. Runs in the caller's thread after the busy check and before arm(),
-        so slow work (building/loading waveforms) doesn't consume pre_delay."""
-
-    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Optional. Runs on the worker after every run (finished, stopped, failed) and
-        after a failed _prepare_stimulus. Must be idempotent."""
-
-    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
-        self._ensure_open()
-
-        stim = self._validate_stimulus(stimulus)
-        if stim is None:
-            return
-
-        with self._lock:
-            if self.stimulus_running:
-                raise RuntimeError(f"{type(self).__name__} Stimulus already running")
-
-            try:
-                self._prepare_stimulus(stim)
-            except BaseException:
-                self._cleanup_stimulus(stim)
-                raise
-            stim.arm()
-            self._stimulus = stim
-            self._wake.set()
-
-        if wait:
-            self.wait_stimulus()
-
-    def stop_stimulus(self, timeout: float | None = None) -> None:
-        stim = self._stimulus
-        if stim is None or not stim.is_running:
-            return
-
-        stim.stop()
-
-        if not stim.wait_finished(timeout):
-            LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
-
-    def wait_stimulus(self, timeout: float | None = None) -> bool:
-        stim = self._stimulus
-        if stim is None:
-            return True
-
-        finished = stim.wait_finished(timeout)
-        if finished:
-            self._raise_pending_error()
-
-        return finished
 
     def _start_stimulus_thread(self) -> None:
         self._wake = Event()
@@ -409,37 +428,27 @@ class BaseStimulator(BaseClass):
             if shutdown.is_set():
                 break
 
-            stim = self._stimulus
-            if stim is None or not stim.is_running:
+            stimulus = self._stimulus
+            if stimulus is None or not stimulus.running:
                 continue
 
             try:
-                self._execute(stim)
+                self._execute(stimulus)
             except Exception as e:
-                if not stim.stopped:
+                if not stimulus.stopped:
                     LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
                     self._error = e
             finally:
                 try:
-                    self._cleanup_stimulus(stim)
-                except Exception:
+                    self._cleanup_stimulus(stimulus)
+                except Exception as e:
                     LOGGER.exception(f"{type(self).__name__} Stimulus cleanup failed")
+                    self._error = e
                 finally:
-                    stim.finish()
+                    stimulus.finish()
 
-    def _execute(self, stim: BaseStimulus) -> None:
-        if stim.pre_delay:
-            if not stim.enter(StimulusState.PRE_DELAY) or stim.wait_until(stim.onset_ns):
-                return
-
-        if not stim.enter(StimulusState.STARTED):
-            return
-
-        self._run_stimulus(stim)
-        if stim.wait_until(stim.offset_ns):
-            return
-
-        if stim.post_delay:
-            if not stim.enter(StimulusState.POST_DELAY):
-                return
-            stim.wait_until(stim.end_ns)
+    def _execute(self, stimulus: BaseStimulus) -> None:
+        while (phase := stimulus.next_phase()) is not None:
+            if phase is StimulusState.ACTIVE:
+                self._run_stimulus(stimulus)
+            stimulus.wait_phase_end()

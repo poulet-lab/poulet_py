@@ -9,6 +9,7 @@ try:
     from numpy import arange, mean, ndarray, zeros
     from pydantic import Field, PrivateAttr, model_validator
 
+    from poulet_py import precise_sleep
     from poulet_py.hardware import SAMPLE_SPEC, BaseHardware, BaseStimulator
     from poulet_py.hardware.stimulator.national_instruments.tasks import (
         NIAnalogInputTask,
@@ -52,6 +53,7 @@ class NIDaQ(BaseHardware, BaseStimulator):
     _capturing: bool = PrivateAttr(default=False)
     _internal_buffer: ndarray = PrivateAttr()
     _ts_buffer: ndarray = PrivateAttr()
+    _armed: bool = PrivateAttr(default=False)
 
     @staticmethod
     def get_available_devices() -> Sequence[DeviceCollection]:
@@ -144,26 +146,26 @@ class NIDaQ(BaseHardware, BaseStimulator):
         # TODO task specific stimulus
         if not any(t._accepts(stimulus) for t in self._write_tasks):
             return None
+
         return stimulus
 
     def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
         self._active_outputs = [t for t in self._write_tasks if t._accepts(stimulus)]
-        n = max(t._prepare(stimulus) for t in self._active_outputs)
-        self._write_clock_task._set_pulse_count(n)
-
-        if self._write_clock_task.hardware_clock:
-            for t in self._active_outputs:
-                t._start()
+        self._arm_outputs(stimulus)
 
     def _run_stimulus(self, stimulus: BaseStimulus) -> None:
         try:
+            if not self._armed:
+                self._arm_outputs(stimulus)
+
             self._fire()
-            stimulus.wait_until(stimulus.offset_ns)
-            self._wait_hw_done()
+
+            if not stimulus.wait_phase_end():
+                self._wait_hw_done(stimulus)
         finally:
             self._halt_outputs()
 
-    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
+    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:  # noqa: ARG002
         self._halt_outputs()
 
     def _create_clocks(self) -> None:
@@ -207,6 +209,16 @@ class NIDaQ(BaseHardware, BaseStimulator):
         if buffer is not None:
             del self._ts_buffer
 
+    def _arm_outputs(self, stimulus: BaseStimulus) -> None:
+        n = max(t._prepare(stimulus) for t in self._active_outputs)
+        self._write_clock_task._set_pulse_count(n)
+
+        if self._write_clock_task.hardware_clock:
+            for t in self._active_outputs:
+                t._start()
+
+        self._armed = True
+
     def _fire(self) -> None:
         if self._write_clock_task.hardware_clock:
             self._write_clock_task._start()
@@ -215,21 +227,18 @@ class NIDaQ(BaseHardware, BaseStimulator):
                 t._start()
 
     def _halt_outputs(self) -> None:
+        self._armed = False
         self._write_clock_task._stop()
+
         for t in self._active_outputs:
             t._zero_out_output()
 
-    def _wait_hw_done(self) -> None:
+    def _wait_hw_done(self, stimulus: BaseStimulus) -> None:
+        tasks = [t._task for t in self._active_outputs]
         if self._write_clock_task.hardware_clock:
-            if self._write_clock_task._task is None:
+            tasks.append(self._write_clock_task._task)
+
+        while not stimulus.interrupted:
+            if all(t is None or t.is_task_done() for t in tasks):
                 return
-
-            while not self._write_clock_task._task.is_task_done():
-                pass
-
-        for t in self._active_outputs:
-            if t._task is None:
-                continue
-
-            while not t._task.is_task_done():
-                pass
+            precise_sleep(0.001)
