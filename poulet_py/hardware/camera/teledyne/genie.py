@@ -8,7 +8,7 @@ try:
     from pyGigEVision import GVCPClient, GVCPError, GVSPReceiver, discover
 
     from poulet_py import LOGGER
-    from poulet_py.hardware import AcquisitionType, BaseHardware
+    from poulet_py.hardware import SAMPLE_SPEC, AcquisitionType, BaseHardware
     from poulet_py.hardware.camera.teledyne.registers.genie import (
         GAIN_RAW_MAX,
         PACKET_SIZE_MAX,
@@ -146,7 +146,7 @@ class GenieCamera(BaseHardware):
 
         self._write(Reg.SOFTWARE_TRIGGER, 1)
 
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return [
             ("data", self.pixel_type.to_numpy(), (self._resolution[1], self._resolution[0])),
         ]

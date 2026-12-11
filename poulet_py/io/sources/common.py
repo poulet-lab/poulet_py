@@ -10,6 +10,7 @@ try:
 
     from poulet_py import LOGGER
     from poulet_py.config import BaseClass
+    from poulet_py.hardware import SAMPLE_SPEC
     from poulet_py.io import EventBus, SinkEvent
     from poulet_py.stimulus import BaseStimulus
 except ImportError as e:
@@ -82,7 +83,7 @@ class BaseSource(BaseClass):
     def _close(self) -> None: ...
 
     @abstractmethod
-    def _get_sample_spec(self) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]: ...
+    def _get_sample_spec(self) -> SAMPLE_SPEC: ...
 
     def _fire(self) -> bool:
         return False

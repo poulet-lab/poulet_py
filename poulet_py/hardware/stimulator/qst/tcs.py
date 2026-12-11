@@ -13,7 +13,7 @@ try:
     from serial.threaded import Packetizer, ReaderThread
 
     from poulet_py import LOGGER, precise_sleep
-    from poulet_py.hardware import BaseHardware, BaseStimulator, TCSCommand
+    from poulet_py.hardware import SAMPLE_SPEC, BaseHardware, BaseStimulator, TCSCommand
     from poulet_py.stimulus import BaseStimulus, TCSStimulus
 except ImportError as e:
     raise ImportError("""
@@ -180,9 +180,7 @@ class TCS(BaseHardware, BaseStimulator):
         self._stop_stimulus_thread()
         self._close_serial()
 
-    def _get_sample_spec(
-        self,
-    ) -> list[tuple[str, str] | tuple[str, str, tuple[int, ...]]]:
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
         return [("data", "float64", (self._N_VALUES,))]
 
     def _start_capture(self) -> None:
