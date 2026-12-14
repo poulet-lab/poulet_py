@@ -2,9 +2,10 @@ try:
     from numpy import ndarray, zeros
     from pydantic import Field, PrivateAttr
 
-    from poulet_py import LOGGER, precise_sleep
+    from poulet_py import LOGGER
     from poulet_py.hardware import SAMPLE_SPEC, AcquisitionType, BaseHardware, BaseStimulator
     from poulet_py.io import BaseSource
+    from poulet_py.stimulus import BaseStimulus
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:
@@ -30,32 +31,25 @@ class HardwareSource(BaseSource):
     def _close(self) -> None:
         self.device.close()
 
-    def _fire(self) -> bool:
+    def _on_stimulus(self, stimulus: BaseStimulus) -> None:
         if isinstance(self.device, BaseStimulator):
-            for st in self._stimuli:
-                self.device.start_stimulus(st)
+            self.device.start_stimulus(stimulus)
 
-                if self.device.acquisition_type == AcquisitionType.FINITE:
-                    self.device.start_capture()
+            if self.device.acquisition_type == AcquisitionType.FINITE:
+                self.device.start_capture()
 
-                    while self.device.stimulus_running:
-                        sample = self.device.read_sample()
+                while self.device.stimulus_running:
+                    sample = self.device.read_sample()
 
-                        if sample is None:
-                            LOGGER.error(
-                                f"{type(self).__name__} error in reading sample, drop sample"
-                            )
-                            continue
+                    if sample is None:
+                        LOGGER.error(f"{type(self).__name__} error in reading sample, drop sample")
+                        continue
 
-                        self._write_samples(sample)
+                    self._write_samples(sample)
 
-                    self.device.stop_capture()
-        else:
-            precise_sleep(self._max_stimulus_duration_ms / 1000.0)
+                self.device.stop_capture()
 
-        return True
-
-    def _acquire(self) -> None:
+    def _continuous_acquisition(self) -> None:
         if self.device.acquisition_type == AcquisitionType.CONTINUOUS:
             samples = self.device.read_many_sample(data=self._temp_buffer)
             self._write_samples(self._temp_buffer[:samples])

@@ -2,7 +2,7 @@ try:
     from collections.abc import Sequence
     from heapq import heapify, heappop, heappush
     from random import shuffle
-    from typing import Literal, TypeVar
+    from typing import Any, Literal, TypeVar
 except ImportError as e:
     raise ImportError("""
 Missing 'tools' module. Install options:
@@ -13,11 +13,10 @@ Missing 'tools' module. Install options:
 T = TypeVar("T")
 
 
-def _shuffle_with_limit(l: list[T], max_consecutive: int) -> list[T]:
-    groups = []
+def _shuffle_with_limit[T](arr: list[T], max_consecutive: int) -> list[T]:
+    groups: list[Any] = []
 
-    # Group equal items without requiring them to be hashable
-    for item in l:
+    for item in arr:
         for group in groups:
             if item == group[0]:
                 group[1] += 1
@@ -25,7 +24,6 @@ def _shuffle_with_limit(l: list[T], max_consecutive: int) -> list[T]:
         else:
             groups.append([item, 1, len(groups)])
 
-    # Max-heap using negative counts
     heap = [(-count, idx, item) for item, count, idx in groups]
     heapify(heap)
 
@@ -60,15 +58,15 @@ def _shuffle_with_limit(l: list[T], max_consecutive: int) -> list[T]:
     return result
 
 
-def repeat(
-    l: Sequence[T],
+def repeat[T](
+    arr: Sequence[T],
     n: int,
     *,
     mode: Literal["random", "sequential"] = "random",
     max_consecutive: int | None = None,
 ) -> Sequence[T]:
-    if len(l) == 0:
-        return l
+    if len(arr) == 0:
+        return arr
 
     if n < 0:
         raise ValueError("n must be >= 0")
@@ -79,13 +77,13 @@ def repeat(
     if max_consecutive is not None and max_consecutive < 1:
         raise ValueError("max_consecutive must be >= 1")
 
-    _l = list(l) * n
+    _arr = list(arr) * n
 
     if mode == "sequential":
-        return _l
+        return _arr
 
     if max_consecutive is None:
-        shuffle(_l)
-        return _l
+        shuffle(_arr)
+        return _arr
 
-    return _shuffle_with_limit(_l, max_consecutive)
+    return _shuffle_with_limit(_arr, max_consecutive)

@@ -6,6 +6,7 @@ try:
     from poulet_py import LOGGER, dumps
     from poulet_py.hardware import SAMPLE_SPEC
     from poulet_py.io import BaseSource
+    from poulet_py.utils.experiment import Trial
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:
@@ -17,7 +18,7 @@ Missing 'sources' module. Install options:
 
 class StimuliMetadataSource(BaseSource):
     max_string_length: int = Field(
-        default=512,
+        default=1024,
         description="Maximum length of the JSON string for metadata. "
         "Longer strings will be truncated.",
     )
@@ -31,12 +32,9 @@ class StimuliMetadataSource(BaseSource):
     def _close(self) -> None:
         pass
 
-    def _fire(self) -> bool:
+    def _on_trial(self, trial: Trial) -> None:
         timestamp = monotonic_ns()
-        meta = [
-            {type(st).__name__: st.model_dump(exclude_unset=True, exclude_none=True)}
-            for st in self._stimuli
-        ]
+        meta = trial.model_dump(serialize_as_any=True, exclude_unset=True, exclude_none=True)
 
         json_data = dumps(meta)
 
@@ -47,5 +45,3 @@ class StimuliMetadataSource(BaseSource):
             json_data = json_data[: self.max_string_length]
 
         self._write_sample((timestamp, json_data))
-
-        return True

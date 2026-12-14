@@ -3,9 +3,9 @@ try:
 
     from pydantic import PrivateAttr
 
-    from poulet_py import precise_sleep
     from poulet_py.hardware import SAMPLE_SPEC
     from poulet_py.io import BaseSource
+    from poulet_py.utils.experiment import Trial
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:
@@ -27,11 +27,8 @@ class CounterSource(BaseSource):
     def _close(self) -> None:
         pass
 
-    def _fire(self) -> bool:
-        self._counter += 1
+    def _on_trial(self, trial: Trial) -> None:
         timestamp = monotonic_ns()
+        self._counter += 1
 
         self._write_sample((timestamp, self._counter))
-        precise_sleep(self._max_stimulus_duration_ms / 1000.0)
-
-        return True
