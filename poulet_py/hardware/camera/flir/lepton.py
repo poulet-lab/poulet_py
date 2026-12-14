@@ -133,7 +133,6 @@ class Lepton(BaseHardware):
     _callback: Any = PrivateAttr(default=None)
     _width: int = PrivateAttr(default=0)
     _height: int = PrivateAttr(default=0)
-    _streaming: bool = PrivateAttr(default=False)
     _direct: bool = PrivateAttr(default=False)  # callback writes straight into the ring buffer
     _frame: ndarray | None = PrivateAttr(default=None)
     _frame_ready: Event = PrivateAttr(default_factory=Event)
@@ -205,7 +204,6 @@ class Lepton(BaseHardware):
         self._set_emissivity()
 
     def _close(self) -> None:
-        self._stop_capture()
         self._callback = None
 
         if _IS_WINDOWS:
@@ -225,9 +223,6 @@ class Lepton(BaseHardware):
         self._devh = self._dev = self._ctx = None
 
     def _start_capture(self) -> None:
-        if self._streaming:
-            return
-
         self._frame_ready.clear()
         self._direct = self.acquisition_type == AcquisitionType.CONTINUOUS
 
@@ -239,13 +234,7 @@ class Lepton(BaseHardware):
             )
             check_result(result, "uvc_start_streaming")
 
-        self._streaming = True
-
     def _stop_capture(self) -> None:
-        if not self._streaming:
-            return
-
-        self._streaming = False
         self._direct = False
 
         if _IS_WINDOWS:

@@ -38,10 +38,10 @@ class BaseHardware(BaseClass, ABC):
     _buffer_needle: int = PrivateAttr(default=0)
     _buffer: ndarray = PrivateAttr()
 
+    _is_capturing: bool = PrivateAttr(default=False)
     _acquisition_thread: Thread = PrivateAttr()
     _stop_acquisition_event: Event = PrivateAttr(default_factory=Event)
     _acquisition_condition: Condition = PrivateAttr(default_factory=Condition)
-    _wake_at: int = PrivateAttr(1)
 
     @abstractmethod
     def _get_sample_spec(self) -> SAMPLE_SPEC: ...
@@ -62,8 +62,8 @@ class BaseHardware(BaseClass, ABC):
     def _acquire_samples(self) -> tuple[ndarray, ndarray] | None: ...
 
     @property
-    def is_open(self) -> bool:
-        return self._is_open
+    def is_capturing(self) -> bool:
+        return self._is_capturing
 
     def open(self) -> None:
         if self._is_open:
@@ -76,7 +76,7 @@ class BaseHardware(BaseClass, ABC):
             self._set_buffer()
 
             if self.acquisition_type == AcquisitionType.CONTINUOUS:
-                self._start_capture()
+                self.start_capture()
                 self._start_acquisition_thread()
         except Exception as e:
             self.close()
@@ -86,29 +86,39 @@ class BaseHardware(BaseClass, ABC):
         if not self._is_open:
             return
 
-        self._is_open = False
-
         with self._acquisition_condition:
             self._acquisition_condition.notify_all()
 
         try:
             if self.acquisition_type == AcquisitionType.CONTINUOUS:
                 self._stop_acquisition_thread()
-                self._stop_capture()
+                self.stop_capture()
         finally:
             self._close()
             self._release_buffer()
+            self._is_open = False
+
+    def start_capture(self) -> None:
+        if self._is_capturing:
+            return
+
+        self._ensure_open()
+        self._start_capture()
+        self._is_capturing = True
+
+    def stop_capture(self) -> None:
+        if not self._is_capturing:
+            return
+
+        self._is_capturing = False
+        self._ensure_open()
+        self._stop_capture()
 
     def read_sample(self, timeout: float | None = None) -> ndarray | None:
         self._ensure_open()
 
         if self.acquisition_type == AcquisitionType.FINITE:
-            self._start_capture()
-            try:
-                item = self._acquire_samples()
-            finally:
-                self._stop_capture()
-
+            item = self._acquire_samples()
             if item is not None:
                 self._samples_to_buffer(item[1], item[0])
 
@@ -129,6 +139,7 @@ class BaseHardware(BaseClass, ABC):
 
     def read_many_sample(self, data: ndarray, n: int = -1, timeout: float = -1) -> int:
         self._ensure_open()
+        self._ensure_capturing()
 
         deadline = monotonic_ns() + int(timeout * 1e9) if timeout >= 0 else None
 
@@ -140,57 +151,50 @@ class BaseHardware(BaseClass, ABC):
                 )
 
             acquired = 0
-            self._start_capture()
-            try:
-                while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
-                    item = self._acquire_samples()
-                    if item is None:
-                        break
+            while (n < 0 or acquired < n) and (deadline is None or monotonic_ns() < deadline):
+                item = self._acquire_samples()
+                if item is None:
+                    break
 
-                    self._samples_to_buffer(item[1], item[0])
-                    acquired += 1
-            finally:
-                self._stop_capture()
+                self._samples_to_buffer(item[1], item[0])
+                acquired += 1
 
         elif self.acquisition_type == AcquisitionType.CONTINUOUS:
-            need = min(n if n > 0 else (1 if timeout >= 0 else 0), self.buffer_size - 1)
+            need = n if n > 0 else self.buffer_size
+            need = min(need, self.buffer_size, len(data))
+
             with self._acquisition_condition:
-                self._wake_at = max(need, 1)
+                self._wait_for_samples(need, timeout if timeout >= 0 else None)
                 self._acquisition_condition.wait_for(
                     lambda: not self._is_open or self._buffer_idx - self._buffer_needle >= need,
                     timeout=timeout if timeout >= 0 else None,
                 )
 
         with self._acquisition_condition:
-            avail = self._buffer_idx - self._buffer_needle
-            if avail <= 0:
-                return 0
+            needle = max(self._buffer_needle, self._buffer_idx - self.buffer_size)
+            count = min(self._buffer_idx - needle, len(data))
+            if n >= 0:
+                count = min(count, n)
 
-            count = avail if n < 0 else min(avail, n)
-
-            size = self.buffer_size
-            buffer = self._buffer
-            needle = self._buffer_needle
-
-            if count > size:
-                needle = self._buffer_idx - size
-                count = size
-
-            count: int = min(count, len(data))
-
-            start = needle % size
+            start = needle % self.buffer_size
             end = start + count
 
-            if end <= size:
-                data[:count] = buffer[start:end]
+            if end <= self.buffer_size:
+                data[:count] = self._buffer[start:end]
             else:
-                first = size - start
-                data[:first] = buffer[start:]
-                data[first:count] = buffer[: count - first]
+                first = self.buffer_size - start
+                data[:first] = self._buffer[start:]
+                data[first:count] = self._buffer[: count - first]
 
             self._buffer_needle = needle + count
 
             return count
+
+    def _ensure_capturing(self) -> None:
+        if not self._is_capturing:
+            raise RuntimeError(
+                f"{type(self).__name__} is not capturing, use start_capture before read_sample"
+            )
 
     def _set_buffer(self) -> None:
         spec = self._get_sample_spec()
@@ -233,9 +237,14 @@ class BaseHardware(BaseClass, ABC):
                     self._buffer[:remainder]["timestamp"] = timestamp[split:]
 
             self._buffer_idx += n
-            # TODO
-            if self._buffer_idx - self._buffer_needle >= self._wake_at:
-                self._acquisition_condition.notify()
+            self._acquisition_condition.notify_all()
+
+    def _wait_for_samples(self, need: int, timeout: float | None) -> None:
+        self._acquisition_condition.wait_for(
+            lambda: not self._is_open or self._buffer_idx - self._buffer_needle >= need,
+            timeout,
+        )
+        self._ensure_open()
 
     def _start_acquisition_thread(self) -> None:
         try:
@@ -288,18 +297,28 @@ class BaseStimulator(BaseClass):
     _shutdown: Event = PrivateAttr(default_factory=Event)
     _thread: Thread | None = PrivateAttr(default=None)
 
-    @abstractmethod
-    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Called at onset. Drive the output; return at offset or when stim.stopped."""
+    @property
+    def stimulus_running(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.running
 
     def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
         "Optional stimulus validation"
         return stimulus
 
-    @property
-    def stimulus_running(self) -> bool:
-        stim = self._stimulus
-        return stim is not None and stim.is_running
+    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Optional. Runs in the caller's thread after the busy check and before start(),
+        so slow work (building/loading waveforms) doesn't consume pre_delay."""
+
+    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Optional. Runs on the worker after every run (finished, stopped, failed) and
+        after a failed _prepare_stimulus. Must be idempotent."""
+
+    @abstractmethod
+    def _run_stimulus(self, stimulus: BaseStimulus) -> None:
+        """Drive the output from stimulus.output_position_ms. Return at offset or as
+        soon as stimulus.interrupted, always leaving the output off. May be called
+        several times per run (after resume or restart)."""
 
     def open(self) -> None:
         if self._is_open:
@@ -315,6 +334,67 @@ class BaseStimulator(BaseClass):
         self._is_open = False
         self._close()
 
+    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
+        self._ensure_open()
+
+        st = self._validate_stimulus(stimulus)
+        if st is None:
+            return
+
+        with self._lock:
+            if self.stimulus_running:
+                raise RuntimeError(f"{type(self).__name__} Stimulus already running")
+
+            try:
+                self._prepare_stimulus(st)
+            except BaseException:
+                self._cleanup_stimulus(st)
+                raise
+
+            st.start()
+            self._stimulus = st
+            self._wake.set()
+
+        if wait:
+            self.wait_stimulus()
+
+    def stop_stimulus(self, timeout: float | None = None) -> None:
+        stimulus = self._stimulus
+        if stimulus is None or not stimulus.running:
+            return
+
+        stimulus.stop()
+
+        if not stimulus.wait_finished(timeout):
+            LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
+
+    def wait_stimulus(self, timeout: float | None = None) -> bool:
+        stimulus = self._stimulus
+        if stimulus is None:
+            return True
+
+        finished = stimulus.wait_finished(timeout)
+        if finished:
+            self._raise_pending_error()
+
+        return finished
+
+    def pause_stimulus(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.pause()
+
+    def resume_stimulus(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.resume()
+
+    def restart_stimulus(self) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.restart()
+
+    def delay_stimulus(self, ms: int) -> bool:
+        stimulus = self._stimulus
+        return stimulus is not None and stimulus.delay(ms)
+
     def _open(self) -> None:
         try:
             self._start_stimulus_thread()
@@ -325,58 +405,6 @@ class BaseStimulator(BaseClass):
     def _close(self) -> None:
         self.stop_stimulus(timeout=5.0)
         self._stop_stimulus_thread()
-
-    def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Optional. Runs in the caller's thread after the busy check and before arm(),
-        so slow work (building/loading waveforms) doesn't consume pre_delay."""
-
-    def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Optional. Runs on the worker after every run (finished, stopped, failed) and
-        after a failed _prepare_stimulus. Must be idempotent."""
-
-    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
-        self._ensure_open()
-
-        stim = self._validate_stimulus(stimulus)
-        if stim is None:
-            return
-
-        with self._lock:
-            if self.stimulus_running:
-                raise RuntimeError(f"{type(self).__name__} Stimulus already running")
-
-            try:
-                self._prepare_stimulus(stim)
-            except BaseException:
-                self._cleanup_stimulus(stim)
-                raise
-            stim.arm()
-            self._stimulus = stim
-            self._wake.set()
-
-        if wait:
-            self.wait_stimulus()
-
-    def stop_stimulus(self, timeout: float | None = None) -> None:
-        stim = self._stimulus
-        if stim is None or not stim.is_running:
-            return
-
-        stim.stop()
-
-        if not stim.wait_finished(timeout):
-            LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
-
-    def wait_stimulus(self, timeout: float | None = None) -> bool:
-        stim = self._stimulus
-        if stim is None:
-            return True
-
-        finished = stim.wait_finished(timeout)
-        if finished:
-            self._raise_pending_error()
-
-        return finished
 
     def _start_stimulus_thread(self) -> None:
         self._wake = Event()
@@ -409,37 +437,27 @@ class BaseStimulator(BaseClass):
             if shutdown.is_set():
                 break
 
-            stim = self._stimulus
-            if stim is None or not stim.is_running:
+            stimulus = self._stimulus
+            if stimulus is None or not stimulus.running:
                 continue
 
             try:
-                self._execute(stim)
+                self._execute(stimulus)
             except Exception as e:
-                if not stim.stopped:
+                if not stimulus.stopped:
                     LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
                     self._error = e
             finally:
                 try:
-                    self._cleanup_stimulus(stim)
-                except Exception:
+                    self._cleanup_stimulus(stimulus)
+                except Exception as e:
                     LOGGER.exception(f"{type(self).__name__} Stimulus cleanup failed")
+                    self._error = e
                 finally:
-                    stim.finish()
+                    stimulus.finish()
 
-    def _execute(self, stim: BaseStimulus) -> None:
-        if stim.pre_delay:
-            if not stim.enter(StimulusState.PRE_DELAY) or stim.wait_until(stim.onset_ns):
-                return
-
-        if not stim.enter(StimulusState.STARTED):
-            return
-
-        self._run_stimulus(stim)
-        if stim.wait_until(stim.offset_ns):
-            return
-
-        if stim.post_delay:
-            if not stim.enter(StimulusState.POST_DELAY):
-                return
-            stim.wait_until(stim.end_ns)
+    def _execute(self, stimulus: BaseStimulus) -> None:
+        while (phase := stimulus.next_phase()) is not None:
+            if phase is StimulusState.ACTIVE:
+                self._run_stimulus(stimulus)
+            stimulus.wait_phase_end()
