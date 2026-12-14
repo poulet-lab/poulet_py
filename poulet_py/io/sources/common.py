@@ -1,8 +1,7 @@
 try:
     from abc import abstractmethod
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from threading import Barrier, Event, Lock, Thread
-    from time import sleep
     from typing import Literal
 
     from numpy import concatenate, ndarray, zeros
@@ -13,6 +12,7 @@ try:
     from poulet_py.hardware import SAMPLE_SPEC
     from poulet_py.io import EventBus, SinkEvent
     from poulet_py.stimulus import BaseStimulus
+    from poulet_py.utils.experiment import Trial
 except ImportError as e:
     raise ImportError("""
 Missing 'sources' module. Install options:
@@ -24,8 +24,9 @@ Missing 'sources' module. Install options:
 
 class BaseSource(BaseClass):
     name: str = Field(..., description="Name of the data source")
-    fire_on: Literal["all"] | tuple[type[BaseStimulus]] = Field(
-        default="all", description="List of stimuli to fire on, or 'all' for all stimuli"
+    trial_filter: Literal["all"] | tuple[type[BaseStimulus], ...] = Field(
+        default="all",
+        description="Filter this source to trigger on specific stimuli ,  or 'all' for all stimuli",
     )
     buffer_size: int = Field(default=100, description="Size of the circular buffer", ge=1)
     conversion_callback: (
@@ -59,9 +60,6 @@ class BaseSource(BaseClass):
     _bus: EventBus = PrivateAttr(default_factory=EventBus)
     _external_bus: bool = PrivateAttr(default=False)
 
-    _stimuli: tuple[BaseStimulus, ...] = PrivateAttr(default_factory=tuple)
-    _max_stimulus_duration_ms: int = PrivateAttr(0)
-
     _lock: Lock = PrivateAttr(default_factory=Lock)
     _buffer: ndarray = PrivateAttr()
     _buffer_idx: int = PrivateAttr(default=0)
@@ -69,12 +67,16 @@ class BaseSource(BaseClass):
     _total_written: int = PrivateAttr(default=0)
     _last_published_written: int = PrivateAttr(default=0)
 
-    _fire_thread: Thread = PrivateAttr()
+    _trial: Trial | None = PrivateAttr(default=None)
+    _trial_thread: Thread = PrivateAttr()
     _publish_thread: Thread = PrivateAttr()
-    _start_fire: Event = PrivateAttr(default_factory=Event)
-    _done_fire: Event = PrivateAttr(default_factory=Event)
+    _start_trial_event: Event = PrivateAttr(default_factory=Event)
+    _done_trial_event: Event = PrivateAttr(default_factory=Event)
     _stop_thread: Event = PrivateAttr(default_factory=Event)
     _barrier: Barrier | None = PrivateAttr(default=None)
+
+    @abstractmethod
+    def _get_sample_spec(self) -> SAMPLE_SPEC: ...
 
     @abstractmethod
     def _open(self) -> None: ...
@@ -82,17 +84,14 @@ class BaseSource(BaseClass):
     @abstractmethod
     def _close(self) -> None: ...
 
-    @abstractmethod
-    def _get_sample_spec(self) -> SAMPLE_SPEC: ...
-
-    def _fire(self) -> bool:
-        return False
-
-    def _acquire(self) -> None:
+    def _on_trial(self, trial: Trial) -> None:
         return
 
-    def _keyboard_controls(self) -> dict[str, tuple[str, Callable]]:
-        return {}
+    def _on_stimulus(self, stimulus: BaseStimulus) -> None:
+        return
+
+    def _continuous_acquisition(self) -> None:
+        return
 
     @property
     def has_crashed(self) -> bool:
@@ -130,10 +129,15 @@ class BaseSource(BaseClass):
         self._open()
         self._set_buffer()
 
-        self._fire_thread = Thread(
-            target=self._fire_loop, daemon=True, name=f"{self.name}-fire-loop"
+        self._stop_thread.clear()
+        self._start_trial_event.clear()
+        self._done_trial_event.clear()
+        self._error = None
+
+        self._trial_thread = Thread(
+            target=self._trial_loop, daemon=True, name=f"{self.name}-trial-loop"
         )
-        self._fire_thread.start()
+        self._trial_thread.start()
 
         self._publish_thread = Thread(
             target=self._publish_loop, daemon=True, name=f"{self.name}-publish-loop"
@@ -143,34 +147,43 @@ class BaseSource(BaseClass):
         self._is_open = True
 
     def close(self) -> None:
-        self._stop_thread.set()
-        self._start_fire.set()
+        if not self._is_open:
+            return
 
-        if self._fire_thread.is_alive():
-            self._fire_thread.join()
+        self._stop_thread.set()
+        self._start_trial_event.set()
+
+        if self._trial_thread.is_alive():
+            self._trial_thread.join(timeout=5)
 
         if self._publish_thread.is_alive():
-            self._publish_thread.join()
+            self._publish_thread.join(timeout=5)
 
         self._close()
+
+        while self._publish():
+            continue
+
         self._del_buffer()
 
         if not self._external_bus:
             self.bus.close()
+
         self._is_open = False
 
-    def fire(self, stimuli: tuple[BaseStimulus, ...]) -> bool:
+    def start_trial(self, trial: Trial) -> bool:
         self._ensure_open()
-        self._stimuli = stimuli
+        self._trial = trial
 
-        self._done_fire.clear()
-        self._start_fire.set()
+        self._done_trial_event.clear()
+        self._start_trial_event.set()
 
         return True
 
     def wait(self) -> bool:
-        self._done_fire.wait()
-        return True
+        res = self._done_trial_event.wait()
+        self._ensure_open()
+        return res
 
     def _ensure_buffer_size(self, n: int) -> None:
         with self._lock:
@@ -243,7 +256,7 @@ class BaseSource(BaseClass):
 
             if isinstance(sample, dict):
                 for k, v in sample.items():
-                    self._buffer[idx][k] = v
+                    self._buffer[k][idx] = v
             else:
                 self._buffer[idx] = sample
 
@@ -285,22 +298,16 @@ class BaseSource(BaseClass):
 
             self._buffer_idx += n
 
-    def _supports(self) -> None:
-        if self.fire_on == "all":
-            return
-        self._stimuli = tuple(st for st in self._stimuli if isinstance(st, self.fire_on))
+    def _filter_trial(self, trial: Trial) -> Sequence[BaseStimulus]:
+        stimuli = trial.stimuli
 
-    def _calculate_stimulus_duration(self) -> None:
-        pre_delay = 0
-        duration = 0
-        post_delay = 0
+        if isinstance(stimuli, BaseStimulus):
+            stimuli = (stimuli,)
 
-        for st in self._stimuli:
-            pre_delay = max(pre_delay, st.pre_delay)
-            duration = max(duration, st.duration)
-            post_delay = max(post_delay, st.post_delay)
+        if self.trial_filter == "all":
+            return stimuli
 
-        self._max_stimulus_duration_ms = pre_delay + duration + post_delay
+        return tuple(st for st in stimuli if isinstance(st, self.trial_filter))
 
     def _publish(self) -> bool:
         chunk = self._get_new_chunk()
@@ -342,38 +349,47 @@ class BaseSource(BaseClass):
 
             self._buffer_needle = current
 
-            return chunk.copy()
+            return chunk
 
-    def _fire_loop(self) -> None:
+    def _trial_loop(self) -> None:
         while not self._stop_thread.is_set():
             try:
-                self._start_fire.wait()
-                self._start_fire.clear()
+                self._start_trial_event.wait()
+                self._start_trial_event.clear()
 
                 if self._stop_thread.is_set():
                     break
 
-                self._supports()
-                self._calculate_stimulus_duration()
+                if self._trial is None:
+                    self._done_trial_event.set()
+                    continue
+
+                stimuli = self._filter_trial(self._trial)
 
                 if self._barrier:
                     self._barrier.wait()
 
-                if self._stimuli:
-                    self._fire()
+                if stimuli:
+                    self._on_trial(self._trial)
 
-                self._done_fire.set()
+                    for st in stimuli:
+                        self._on_stimulus(st)
+                        st.wait_finished()
+
+                self._done_trial_event.set()
             except Exception as e:
-                LOGGER.exception(f"{type(self).__name__} file thread crashed")
+                LOGGER.exception(f"{type(self).__name__} trial thread crashed")
                 self._error = e
                 self._stop_thread.set()
+            finally:
+                self._done_trial_event.set()
 
     def _publish_loop(self) -> None:
         while not self._stop_thread.is_set():
             try:
-                self._acquire()
+                self._continuous_acquisition()
                 self._publish()
-                sleep(0.01)
+                self._stop_thread.wait(0.01)
             except Exception as e:
                 LOGGER.exception(f"{type(self).__name__} publish thread crashed")
                 self._error = e

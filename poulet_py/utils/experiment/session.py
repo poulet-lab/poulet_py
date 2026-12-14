@@ -245,7 +245,7 @@ class Session(BaseClass):
                         if s.has_crashed:
                             raise RuntimeError(f"Source {s.name} has crashed, Stopping Experiment")
 
-                        s.fire(current_trial.stimuli)
+                        s.start_trial(current_trial)
 
                     for s in self.sources:
                         s.wait()

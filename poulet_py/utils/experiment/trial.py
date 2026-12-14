@@ -29,9 +29,6 @@ class Trial(BaseModel):
 
     @model_validator(mode="after")
     def validate_stimuli(self) -> Self:
-        if not isinstance(self.stimuli, Sequence):
-            self.stimuli = [self.stimuli]
-
         if isinstance(self.isi, range):
             self.isi = list(self.isi)
         return self
