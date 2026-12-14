@@ -1,7 +1,7 @@
 try:
     from abc import abstractmethod
     from collections.abc import Sequence
-    from typing import Any
+    from typing import TYPE_CHECKING, Any
 
     from numpy import (
         arange,
@@ -21,9 +21,14 @@ try:
     from numpy.typing import NDArray
     from pydantic import Field
 
-    from poulet_py.hardware.stimulator.national_instruments.tasks import _NIOutputTask
     from poulet_py.stimulus import BaseStimulus
 
+    if TYPE_CHECKING:
+        from poulet_py.hardware.stimulator.national_instruments.tasks import _NIOutputTask
+
+        _TaskType = type[_NIOutputTask]
+    else:
+        _TaskType = type
 except ImportError as e:
     raise ImportError("""
 Missing 'stim' module. Install options:
@@ -34,7 +39,7 @@ Missing 'stim' module. Install options:
 
 
 class _NIBaseStimulus(BaseStimulus):
-    run_on_task: type[_NIOutputTask] | None = Field(default=None)
+    run_on_task: _TaskType | None = Field(default=None)
 
     def build(self, rate: float) -> NDArray:
         if rate <= 0:
