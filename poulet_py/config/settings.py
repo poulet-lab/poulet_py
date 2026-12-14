@@ -41,6 +41,7 @@ Usage Examples
     >>> print(custom_settings.log.file)  # Output: "/custom/path.log"
 """
 
+from os import environ
 from platform import system
 
 from dotenv import find_dotenv
@@ -67,7 +68,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_nested_delimiter="__",
-        env_file=find_dotenv(),
+        env_file=environ.get("POULET_ENV_FILE") or find_dotenv(usecwd=True),
         env_file_encoding="utf-8",
         extra="ignore",
     )
