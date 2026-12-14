@@ -77,7 +77,7 @@ class TCSCommand(bytes, Enum):
     STIMULATION_DURATION = b"D%d%05d"
     # xxx=001-255 (trigger_channel), yyy=010-999 (duration), unit=ms, default: 255300
     TRIGGER_CHANNEL_DURATION = b"T%03d%03d"
-    # Buzzer ddd: duration in 10X ms, fff: frequency in 10× Hz
+    # Buzzer ddd: duration in 10X ms, fff: frequency in 10X Hz
     BUZZER = b"Z%03d%03d"
 
     def format(self, *args: int | float) -> bytes:
