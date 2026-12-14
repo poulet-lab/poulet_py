@@ -26,7 +26,7 @@ classifiers = [
 dependencies = [
   "lazy_loader<=0.6",
   "pydantic<=2.14.4",
-  "pydantic-settings<=2.16.0",
+  "pydantic-settings<=2.16.4",
   "python-dotenv<=1.2.4",
   "rich<=15.0.0",
   "deprecated<=3.0.0",
@@ -63,7 +63,7 @@ artifacts = [
 # Converters
 seq = [
   "flirpy<=0.6.2",
-  "zstandard<=0.25.0",
+  "zstandard<=0.26.0",
   "pandas<=3.0.6",
   "pillow<=12.3.0",
   "h5py<=3.16.0",
