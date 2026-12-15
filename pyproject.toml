@@ -125,7 +125,7 @@ docs = [
   "sphinx<=9.1.1",
   "pydata-sphinx-theme<=0.25.0",
   "sphinx-autodoc-typehints<=3.13.10",
-  "ipython<=9.17.1",
+  "ipython<=9.19.1",
   "myst_parser<=5.2.0",
 ]
 
