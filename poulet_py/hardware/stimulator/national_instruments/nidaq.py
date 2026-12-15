@@ -152,7 +152,7 @@ class NIDaQ(BaseHardware, BaseStimulator):
 
             self._fire()
 
-            if not stimulus.wait_phase_end():
+            if not stimulus.wait_state_end():
                 self._wait_hw_done(stimulus)
         finally:
             self._halt_outputs()

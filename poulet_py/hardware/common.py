@@ -454,10 +454,10 @@ class BaseStimulator(BaseClass):
                     LOGGER.exception(f"{type(self).__name__} Stimulus cleanup failed")
                     self._error = e
                 finally:
-                    stimulus.finish()
+                    stimulus.stop()
 
     def _execute(self, stimulus: BaseStimulus) -> None:
-        while (phase := stimulus.next_phase()) is not None:
+        while (phase := stimulus.next()) is not None:
             if phase is StimulusState.ACTIVE:
                 self._run_stimulus(stimulus)
-            stimulus.wait_phase_end()
+            stimulus.wait_state_end()
