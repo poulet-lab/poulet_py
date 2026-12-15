@@ -73,7 +73,7 @@ camera = [
   "cv2_enumerate_cameras<=1.4.0",
   "pypylon<=26.10",
   "opencv-python<=5.1.0.95",
-  "numpy<=2.5.4",
+  "numpy<=2.5.5",
   "pythonnet<=3.2.1; platform_system == 'Windows'",
   "pyGigEVision<=0.3.1",
 ]
@@ -92,10 +92,10 @@ triggers = ["poulet_py[gpio]"]
 gpio = ["gpiozero<=2.0.1.post3", "lgpio<=0.2.2.0; platform_system == 'Linux'"]
 # IO
 event = ["numpydantic<=2.0.1"]
-sinks = ["poulet_py[event]", "h5py<=3.16.0", "numpy<=2.5.4"]
+sinks = ["poulet_py[event]", "h5py<=3.16.0", "numpy<=2.5.5"]
 sources = [
   "poulet_py[event]",
-  "numpy<=2.5.4",
+  "numpy<=2.5.5",
   "open-ephys-python-tools<=1.0.1",
   "spidev<=3.8; platform_system == 'Linux'",
   "adafruit-circuitpython-max31856<=0.12.7; platform_system != 'Windows'",
@@ -108,7 +108,7 @@ exp = ["poulet_py[io]"]
 vis = [
   "darkdetect<=0.8.0",
   "dearpygui<=2.3.1",
-  "numpy<=2.5.4",
+  "numpy<=2.5.5",
   "screeninfo<=0.8.1",
 ]
 ## Main modules ##
