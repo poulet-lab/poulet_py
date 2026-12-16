@@ -115,7 +115,7 @@ vis = [
 converters = ["poulet_py[seq]"]
 hardware = ["poulet_py[camera, sensor, stimulator, triggers]"]
 io = ["poulet_py[event, sinks, sources]"]
-stimuli = ["poulet_py[qst, nidaq, io, tools, utils]"]
+stimuli = ["poulet_py[qst, ni, io, tools, utils]"]
 tools = ["orjson<=3.13.0"]
 utils = ["poulet_py[exp, vis]"]
 # Install all modules
