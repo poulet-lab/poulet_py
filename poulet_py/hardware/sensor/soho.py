@@ -417,7 +417,7 @@ class Soho(BaseHardware):
 
         ``_stop`` is true while the socket is down so callers can freeze a
         pre-run timer. ``_active`` stays true unless the operator declines
-        to resume or the new connection fails.
+        to resume.
 
         Raises
         ------

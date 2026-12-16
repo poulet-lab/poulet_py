@@ -109,8 +109,8 @@ def open_ponemah(
 
     try:
         if run_as_admin:
-            run(  # noqa: S603
-                [  # noqa: S607
+            run(
+                [
                     "powershell",
                     "-Command",
                     f'Start-Process "{executable}" -Verb RunAs',
@@ -118,7 +118,7 @@ def open_ponemah(
                 check=True,
             )
         else:
-            Popen(executable)  # noqa: S603
+            Popen(executable)
         LOGGER.info("Ponemah launched successfully")
         console.print("[bold green]Ponemah launched.[/bold green]")
         sleep(wait_seconds)
