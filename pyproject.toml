@@ -29,7 +29,7 @@ dependencies = [
   "pydantic-settings<=2.16.4",
   "python-dotenv<=1.2.4",
   "rich<=15.0.0",
-  "deprecated<=3.0.0",
+  "deprecated<=3.0.1",
   "prompt-toolkit<=3.0.53",
 
 ]
