@@ -12,5 +12,5 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
-   poulet_py.utils.oscilloscope
+   poulet_py.utils.visualizers
    poulet_py.utils.stimulator
