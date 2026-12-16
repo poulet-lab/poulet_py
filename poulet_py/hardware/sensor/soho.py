@@ -3,7 +3,7 @@
 ``Soho`` is a :class:`~poulet_py.hardware.common.BaseHardware` sensor. It
 reads the Ponemah TCP stream: a 2-byte big-endian length, then that many
 ASCII bytes split on ``;``. Type ``1`` is channel metadata. Type ``2`` is
-one sample. The default acquisition mode is continuous.
+one sample. Capture is continuous only: finite and idle modes are rejected.
 
 Recording helpers used by the thermal-probe and thermal-ring experiments
 (``start``, ``stop``, ``save``, the Space / E / T prompts) stay on this
@@ -33,7 +33,7 @@ try:
     from prompt_toolkit.layout.containers import Window
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.shortcuts import yes_no_dialog
-    from pydantic import Field, PrivateAttr
+    from pydantic import Field, PrivateAttr, field_validator
     from rich.console import Console
 
     from poulet_py import LOGGER
@@ -200,8 +200,19 @@ class Soho(BaseHardware):
 
     acquisition_type: AcquisitionType = Field(
         default=AcquisitionType.CONTINUOUS,
-        description="Continuous streams from Ponemah. FINITE waits for start_capture().",
+        description="Continuous only. Finite and idle modes are rejected.",
     )
+
+    @field_validator("acquisition_type")
+    @classmethod
+    def _continuous_capture_only(cls, value: AcquisitionType) -> AcquisitionType:
+        """Reject modes the Ponemah clients do not use."""
+        if value is not AcquisitionType.CONTINUOUS:
+            raise ValueError(
+                "Soho only supports continuous capture. "
+                "Finite and idle modes are not used by the Ponemah clients."
+            )
+        return value
     host: str = Field(default=HOST, min_length=1, description="Ponemah hostname or IP address.")
     port: int = Field(default=PORT, ge=1, le=65535, description="Ponemah TCP port.")
     timeout: float = Field(
@@ -452,7 +463,12 @@ class Soho(BaseHardware):
         self._active = False
 
     def _open(self) -> None:
-        """Connect and start the reader. Continuous mode accepts samples at once."""
+        """Connect and start the reader. Samples are accepted immediately."""
+        if self.acquisition_type is not AcquisitionType.CONTINUOUS:
+            raise ValueError(
+                "Soho only supports continuous capture. "
+                "Finite and idle modes are not used by the Ponemah clients."
+            )
         self._connection_baseline = self._data
         self._rows = {}
         self._packet_count = 0
@@ -460,10 +476,7 @@ class Soho(BaseHardware):
         self._capture_queue = SimpleQueue()
         self._closing.clear()
         self._reader_stop.clear()
-        if self.acquisition_type == AcquisitionType.CONTINUOUS:
-            self._accept_samples.set()
-        else:
-            self._accept_samples.clear()
+        self._accept_samples.set()
         try:
             self._connect()
         except OSError as err:
@@ -484,9 +497,7 @@ class Soho(BaseHardware):
         return [("data", "O")]
 
     def _start_capture(self) -> None:
-        """Accept type 2 packets. Finite mode drops anything queued while idle."""
-        if self.acquisition_type == AcquisitionType.FINITE:
-            self._capture_queue = SimpleQueue()
+        """Accept type 2 packets into the handoff queue."""
         self._accept_samples.set()
 
     def _stop_capture(self) -> None:
