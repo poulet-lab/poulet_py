@@ -347,7 +347,7 @@ class Soho(BaseHardware):
         except OSError as err:
             self.log_error(str(err), self.error_log_file)
 
-    def start(self, *, keyboard_handler: str = _KEYBOARD_INTERNAL) -> None:
+    def start(self, keyboard_handler: str = _KEYBOARD_INTERNAL) -> None:
         """Arm recording after Space, then open the Ponemah stream.
 
         Parameters
