@@ -175,11 +175,14 @@ def _sample_from_fields(
 class Soho(BaseHardware):
     """Ponemah TCP client for DSI SoHo telemetry.
 
-    ``open`` connects to ``host:port``. In continuous mode, which is the
-    default, capture starts immediately and a reader thread fills the ring
-    buffer. ``read_sample`` returns the latest queued packet. ``data`` is
-    the full pandas table used by ``save``, merged on
+    ``open`` connects to ``host:port`` and starts capture. A reader thread
+    fills the ring buffer, and the acquisition thread drains that handoff
+    while the device stays open. ``read_sample`` returns the latest queued
+    packet. ``data`` is the full pandas table used by ``save``, merged on
     ``(ElapsedTime, RealTime)`` the same way as the previous collector.
+    A failed ``start`` or an unexpected socket close ends the legacy
+    session (``_active`` false and ``_stop`` true) and closes the hardware.
+    An intentional pause still leaves ``_active`` true.
 
     Positional construction stays ``Soho(host, port)``.
 
@@ -229,6 +232,7 @@ class Soho(BaseHardware):
     _data_lock: Lock = PrivateAttr(default_factory=Lock)
     _active: bool = PrivateAttr(default=True)
     _stop: bool = PrivateAttr(default=False)
+    _closing: Event = PrivateAttr(default_factory=Event)
     _skip_keyboard_join: bool = PrivateAttr(default=False)
     _keyboard_thread: Thread | None = PrivateAttr(default=None)
 
@@ -360,6 +364,9 @@ class Soho(BaseHardware):
         ------
         RuntimeError
             When a reader thread is already alive.
+
+        A refused connection logs the error, keeps rows already accepted,
+        and ends the legacy session.
         """
         if self._reader_is_alive():
             raise RuntimeError(f"{type(self).__name__} is already recording")
@@ -376,6 +383,7 @@ class Soho(BaseHardware):
             self.open()
         except RuntimeError as err:
             self.log_error(str(err), self.error_log_file)
+            self._end_legacy_session()
             return
 
         if keyboard_handler == _KEYBOARD_INTERNAL:
@@ -389,6 +397,7 @@ class Soho(BaseHardware):
 
     def stop(self) -> None:
         """End the session, close the socket, and stop the keyboard thread."""
+        self._closing.set()
         self._stop = True
         self._active = False
         self._stop_keyboard_listener()
@@ -433,6 +442,15 @@ class Soho(BaseHardware):
                 "pause_and_test_connection() cannot be called from a running event loop"
             )
 
+    def _end_legacy_session(self) -> None:
+        """Stop the legacy session without touching an intentional pause.
+
+        Callers treat ``_active`` as "still recording" and ``_stop`` as
+        "timer frozen". Both are set here so a dead stream is not a pause.
+        """
+        self._stop = True
+        self._active = False
+
     def _open(self) -> None:
         """Connect and start the reader. Continuous mode accepts samples at once."""
         self._connection_baseline = self._data
@@ -440,6 +458,7 @@ class Soho(BaseHardware):
         self._packet_count = 0
         self._channels = {}
         self._capture_queue = SimpleQueue()
+        self._closing.clear()
         self._reader_stop.clear()
         if self.acquisition_type == AcquisitionType.CONTINUOUS:
             self._accept_samples.set()
@@ -454,6 +473,7 @@ class Soho(BaseHardware):
 
     def _close(self) -> None:
         """Stop the reader, publish rows, and close the socket."""
+        self._closing.set()
         self._accept_samples.clear()
         self._stop_reader()
         self._publish_rows()
@@ -532,6 +552,7 @@ class Soho(BaseHardware):
 
     def _reader_loop(self) -> None:
         """Read length-prefixed frames until the socket closes or stop is set."""
+        lost = False
         try:
             while not self._reader_stop.is_set():
                 try:
@@ -539,16 +560,24 @@ class Soho(BaseHardware):
                     length = unpack(">H", raw_length)[0]
                     payload = self._read_exact(length)
                 except (ConnectionError, OSError) as err:
-                    if not self._reader_stop.is_set():
-                        self.log_error(str(err), self.error_log_file)
+                    if self._closing.is_set() or self._reader_stop.is_set():
+                        break
+                    self.log_error(str(err), self.error_log_file)
+                    lost = True
                     break
                 try:
                     self._handle_payload(payload, monotonic_ns(), time())
                 except Exception as err:
                     self.log_error(str(err), self.error_log_file)
+                    if not self._closing.is_set() and not self._reader_stop.is_set():
+                        lost = True
                     break
         finally:
             self._publish_rows()
+            if lost and not self._closing.is_set() and not self._reader_stop.is_set():
+                self._end_legacy_session()
+                if self.is_open:
+                    self.close()
 
     def _read_exact(self, n: int) -> bytes:
         """Read ``n`` bytes, retrying timeouts without dropping a partial frame.
@@ -667,6 +696,7 @@ class Soho(BaseHardware):
     async def _pause_and_test_connection_async(self) -> None:
         """Disconnect, handshake, and optionally open the stream again."""
         console.print("[bold yellow]Pausing recording...[/bold yellow]")
+        self._closing.set()
         self._stop = True
         if self.is_open:
             self.close()
@@ -693,7 +723,7 @@ class Soho(BaseHardware):
         except RuntimeError as err:
             self.log_error(str(err), self.error_log_file)
             console.print("[bold red]Recording not resumed.[/bold red]")
-            self._active = False
+            self._end_legacy_session()
             return
         console.print("[bold green]Recording resumed.[/bold green]")
 
