@@ -159,31 +159,10 @@ def test_unknown_channel_and_short_frames_are_skipped(ponemah: FakePonemah) -> N
     assert len(frame) == 2
 
 
-def test_finite_waits_for_start_capture(ponemah: FakePonemah) -> None:
-    device = Soho(
-        "127.0.0.1",
-        ponemah.port,
-        acquisition_type=AcquisitionType.FINITE,
-    )
-    device.open()
-    try:
-        assert device.is_open
-        assert not device.is_capturing
-        ponemah.add(_META_TEMP)
-        sleep(0.3)
-        assert device.read_sample(timeout=0.2) is None
-        device.start_capture()
-        assert device.is_capturing
-        ponemah.add("2;0;7;12,12:00:03,go,35.0")
-        sample = _wait_for_sample(device)
-        assert sample is not None
-        assert _as_sample(sample)["parameters"]["Temperature"] == "35.0"
-    finally:
-        device.close()
-    frame = device.data
-    assert frame is not None
-    assert len(frame) == 1
-    assert frame.iloc[0][("BodyTemp", "Temperature")] == "35.0"
+@pytest.mark.parametrize("mode", [AcquisitionType.FINITE, AcquisitionType.NONE])
+def test_non_continuous_capture_is_rejected(mode: AcquisitionType) -> None:
+    with pytest.raises(ValidationError, match="continuous"):
+        Soho(acquisition_type=mode)
 
 
 def test_start_external_keyboard_then_stop(
