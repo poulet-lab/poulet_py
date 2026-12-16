@@ -12,6 +12,7 @@ Subpackages
 .. toctree::
    :maxdepth: 4
 
+   poulet_py.hardware.stimulator.julabo
    poulet_py.hardware.stimulator.qst
 
 Submodules
@@ -21,4 +22,3 @@ Submodules
    :maxdepth: 4
 
    poulet_py.hardware.stimulator.arduino
-   poulet_py.hardware.stimulator.julabo

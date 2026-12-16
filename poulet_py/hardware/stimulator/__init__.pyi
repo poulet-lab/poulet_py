@@ -1,5 +1,5 @@
 from .arduino import Arduino
-from .julabo import JulaboChiller
+from .julabo import JulaboChiller, JulaboCommand
 from .national_instruments import (
     NIAnalogInputChannel,
     NIAnalogInputTask,
@@ -17,6 +17,7 @@ __all__ = [
     "TCS",
     "Arduino",
     "JulaboChiller",
+    "JulaboCommand",
     "NIAnalogInputChannel",
     "NIAnalogInputTask",
     "NIAnalogOutputChannel",
