@@ -27,6 +27,7 @@ class _FakeReader:
         self.protocol = protocol
         self.written: list[bytes] = []
         self.responses = dict(_RESPONSES)
+        self.held: dict[bytes, bytes] = {}
         self.name = ""
 
     def start(self) -> None:
@@ -40,10 +41,18 @@ class _FakeReader:
 
     def write(self, data: bytes) -> int:
         self.written.append(data)
+        held = self.held.get(data)
+        if held is not None:
+            return len(data)
         response = self.responses.get(data)
         if response is not None:
             self.protocol.data_received(response + b"\r\n")
         return len(data)
+
+    def release(self, data: bytes) -> None:
+        """Deliver a reply that ``write`` withheld."""
+        response = self.held.pop(data)
+        self.protocol.data_received(response + b"\r\n")
 
 
 class _Rig:
@@ -225,6 +234,18 @@ def test_relative_timestamp(opened: JulaboChiller) -> None:
         opened.get_temperature()
     assert opened.latest_timestamp == pytest.approx(0.25)
     assert opened.start_time == pytest.approx(1000.0)
+
+
+def test_delayed_reply_does_not_answer_the_next_query(
+    opened: JulaboChiller, rig: _Rig
+) -> None:
+    reader = rig.readers[-1]
+    reader.responses.pop(b"IN_PV_00\r\n")
+    reader.held[b"IN_PV_00\r\n"] = b"21.4"
+    opened.timeout = 0.05
+    assert opened.get_temperature() is None
+    reader.release(b"IN_PV_00\r\n")
+    assert opened.check_status() == "OK"
 
 
 def test_read_without_a_waiting_line(opened: JulaboChiller, rig: _Rig) -> None:

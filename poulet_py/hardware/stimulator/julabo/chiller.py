@@ -3,7 +3,7 @@ try:
     import os
     from collections.abc import Callable
     from queue import Empty, Queue
-    from threading import RLock
+    from threading import Lock, RLock
     from time import monotonic_ns, sleep, time
     from typing import Any
 
@@ -51,20 +51,27 @@ class _JulaboProtocol:
         self._on_line = on_line
         self._on_lost = on_lost
         self._buffer = bytearray()
+        self._lock = Lock()
         self.transport: Any = None
 
     def connection_made(self, transport: Any) -> None:
         self.transport = transport
 
     def data_received(self, data: bytes) -> None:
-        self._buffer.extend(data)
-        while True:
-            split = self._buffer.find(b"\n")
-            if split < 0:
-                return
-            packet = bytes(self._buffer[:split])
-            del self._buffer[: split + 1]
-            self._on_line(packet, monotonic_ns())
+        with self._lock:
+            self._buffer.extend(data)
+            while True:
+                split = self._buffer.find(b"\n")
+                if split < 0:
+                    return
+                packet = bytes(self._buffer[:split])
+                del self._buffer[: split + 1]
+                self._on_line(packet, monotonic_ns())
+
+    def clear(self) -> None:
+        """Drop a partial line so it cannot finish after a resync."""
+        with self._lock:
+            self._buffer.clear()
 
     def connection_lost(self, exc: BaseException | None) -> None:
         self.transport = None
@@ -88,12 +95,18 @@ class JulaboChiller(BaseHardware, BaseStimulator):
         description="Serial port, for example COM12 or /dev/ttyACM0",
     )
     baudrate: int = Field(default=9600, gt=0, description="Serial baud rate")
-    timeout: float = Field(default=1.0, gt=0, description="Seconds to wait for a capture reply")
+    timeout: float = Field(
+        default=1.0,
+        gt=0,
+        description="Seconds to wait for one serial reply",
+    )
 
     _serial: serial.Serial | None = PrivateAttr(default=None)
     _reader: ReaderThread | None = PrivateAttr(default=None)
+    _protocol: _JulaboProtocol | None = PrivateAttr(default=None)
     _line_queue: Queue[tuple[int, bytes]] = PrivateAttr()
     _cmd_lock: RLock = PrivateAttr(default_factory=RLock)
+    _link_synced: bool = PrivateAttr(default=True)
 
     _start_time: float | None = PrivateAttr(default=None)
     _latest_timestamp: float | None = PrivateAttr(default=None)
@@ -118,7 +131,7 @@ class JulaboChiller(BaseHardware, BaseStimulator):
         baudrate : int, optional
             Serial baud rate. Default is 9600.
         timeout : float, optional
-            Seconds to wait for a capture reply. Default is 1.
+            Seconds to wait for one serial reply. Default is 1.
         **kwargs
             Other hardware fields, such as ``acquisition_type``.
         """
@@ -175,21 +188,15 @@ class JulaboChiller(BaseHardware, BaseStimulator):
         return [("data", "float64")]
 
     def _start_capture(self) -> None:
-        self._line_queue = Queue()
+        """Capture reads the reply queue opened with the serial port."""
 
     def _stop_capture(self) -> None:
-        pass
+        """The reader stays up until the port closes."""
 
     def _acquire_samples(self) -> tuple[_Array, _Array] | None:
         if not self._is_capturing:
             return None
-        try:
-            with self._cmd_lock:
-                self._send(JulaboCommand.READ_TEMPERATURE)
-                item = self._receive(block=True)
-        except (OSError, UnicodeError):
-            LOGGER.exception(f"{type(self).__name__} temperature read failed")
-            return None
+        item = self._exchange(JulaboCommand.READ_TEMPERATURE)
         if item is None:
             return None
         timestamp, text = item
@@ -362,9 +369,62 @@ class JulaboChiller(BaseHardware, BaseStimulator):
             LOGGER.exception("Error saving temperature")
 
     def _query(self, command: str) -> str | None:
-        with self._cmd_lock:
-            self.write(command)
-            return self.read()
+        item = self._exchange(command)
+        if item is None:
+            return None
+        return self._remember_line(item)
+
+    def _exchange(self, command: str) -> tuple[int, str] | None:
+        """Send one command and wait for its reply.
+
+        A timed-out or partial exchange is marked out of sync. The next
+        exchange waits until a late line has arrived and the link has gone
+        quiet, then sends.
+        """
+        self._ensure_open()
+        try:
+            with self._cmd_lock:
+                if not self._link_synced:
+                    self._recover_link()
+                if not self._send(command):
+                    return None
+                item = self._await_reply()
+                if item is None:
+                    self._link_synced = False
+                    return None
+                return item
+        except (OSError, UnicodeError):
+            self._link_synced = False
+            LOGGER.exception(f"{type(self).__name__} command failed")
+            return None
+
+    def _recover_link(self) -> None:
+        """Discard a late reply, then wait until the line stays quiet."""
+        while True:
+            self._discard_buffered_input()
+            try:
+                self._line_queue.get(timeout=self.timeout)
+            except Empty:
+                self._discard_buffered_input()
+                try:
+                    self._line_queue.get_nowait()
+                except Empty:
+                    self._link_synced = True
+                    return
+
+    def _discard_buffered_input(self) -> None:
+        """Drop queued lines, a partial frame, and bytes still in the port."""
+        while True:
+            try:
+                self._line_queue.get_nowait()
+            except Empty:
+                break
+        protocol = self._protocol
+        if protocol is not None:
+            protocol.clear()
+        serial_port = self._serial
+        if serial_port is not None and serial_port.is_open:
+            serial_port.reset_input_buffer()
 
     def _remember_line(self, item: tuple[int, str] | None) -> str | None:
         if item is None:
@@ -375,6 +435,7 @@ class JulaboChiller(BaseHardware, BaseStimulator):
 
     def _open_serial(self) -> None:
         self._line_queue = Queue()
+        self._link_synced = True
         try:
             self._serial = serial.Serial(
                 port=self.port,
@@ -387,10 +448,9 @@ class JulaboChiller(BaseHardware, BaseStimulator):
         except OSError as exc:
             raise RuntimeError(f"{type(self).__name__} Serial initialization failed") from exc
 
-        reader = ReaderThread(
-            self._serial,
-            lambda: _JulaboProtocol(self._handle_line, self._handle_connection_lost),
-        )
+        protocol = _JulaboProtocol(self._handle_line, self._handle_connection_lost)
+        self._protocol = protocol
+        reader = ReaderThread(self._serial, lambda: protocol)
         reader.name = "Julabo Reader Thread"
         self._reader = reader
         reader.start()
@@ -407,16 +467,33 @@ class JulaboChiller(BaseHardware, BaseStimulator):
             serial_port.reset_input_buffer()
             serial_port.reset_output_buffer()
             serial_port.close()
+        self._protocol = None
+        self._link_synced = True
 
-    def _send(self, command: str) -> None:
+    def _send(self, command: str) -> bool:
+        """Write one command. A short write leaves the link out of sync."""
         reader = self._reader
         if reader is None:
             raise RuntimeError(f"{type(self).__name__} serial reader is not running")
         payload = command.encode("ascii") + b"\r\n"
         written = reader.write(payload)
         if written != len(payload):
-            LOGGER.warning(f"{type(self).__name__} Partial write: {written}/{len(payload)} bytes")
+            LOGGER.warning(
+                f"{type(self).__name__} Partial write: {written}/{len(payload)} bytes"
+            )
+            self._link_synced = False
+            return False
         sleep(_COMMAND_GUARD_S)
+        return True
+
+    def _await_reply(self) -> tuple[int, str] | None:
+        """Return the next line within ``timeout``, or None."""
+        sleep(_COMMAND_GUARD_S)
+        try:
+            timestamp, line = self._line_queue.get(timeout=self.timeout)
+        except Empty:
+            return None
+        return timestamp, line.decode("ascii").strip()
 
     def _receive(self, *, block: bool) -> tuple[int, str] | None:
         sleep(_COMMAND_GUARD_S)
