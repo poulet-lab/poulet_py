@@ -1,7 +1,7 @@
 """Soho against a local server that replays Ponemah frames."""
 
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from threading import Thread
 from time import monotonic, sleep
@@ -46,6 +46,15 @@ def _wait_for_sample(device: Soho, timeout: float = 3.0) -> ndarray[Any, Any] | 
             return sample
         sleep(0.02)
     return None
+
+
+def _until(ready: Callable[[], bool], timeout: float = 6.0) -> bool:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if ready():
+            return True
+        sleep(0.02)
+    return False
 
 
 def _as_sample(sample: ndarray[Any, Any]) -> SohoSample:
@@ -295,3 +304,82 @@ def test_context_manager_closes_after_connection_error() -> None:
         with device:
             pass
     assert not device.is_open
+
+
+def test_refused_start_ends_session_and_keeps_rows(
+    ponemah: FakePonemah, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused start keeps accepted rows and leaves the device closed."""
+    monkeypatch.setattr(soho_mod, "_wait_for_space", lambda _prompt: None)
+    ponemah.add(_META_TEMP)
+    ponemah.add(_DATA_TEMP)
+    device = Soho("127.0.0.1", ponemah.port)
+    device.start(keyboard_handler="external")
+    try:
+        assert _wait_for_sample(device) is not None
+        device.stop()
+        closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed.bind(("127.0.0.1", 0))
+        refused_port = int(closed.getsockname()[1])
+        closed.close()
+        device.port = refused_port
+        device.start(keyboard_handler="external")
+        assert not device._active
+        assert device._stop
+        assert not device.is_open
+        assert not device.is_capturing
+        frame = device.data
+        assert frame is not None
+        assert len(frame) == 1
+        assert frame.iloc[0][("BodyTemp", "Temperature")] == "36.5"
+    finally:
+        device.close()
+
+
+def test_peer_disconnect_ends_session_and_keeps_rows(
+    ponemah: FakePonemah, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dropped peer ends the session, keeps the row, and can record again."""
+    monkeypatch.setattr(soho_mod, "_wait_for_space", lambda _prompt: None)
+    ponemah.add(_META_TEMP)
+    ponemah.add(_DATA_TEMP)
+    device = Soho("127.0.0.1", ponemah.port)
+    device.start(keyboard_handler="external")
+    try:
+        assert _wait_for_sample(device) is not None
+        assert device._active
+        assert not device._stop
+        ponemah.drop_clients()
+
+        def _session_ended() -> bool:
+            return (
+                not device._active
+                and device._stop
+                and not device.is_open
+                and not device.is_capturing
+                and not device._reader_is_alive()
+            )
+
+        assert _until(_session_ended)
+        frame = device.data
+        assert frame is not None
+        assert len(frame) == 1
+        assert frame.iloc[0][("BodyTemp", "Temperature")] == "36.5"
+        device.close()
+        ponemah.clear()
+        ponemah.add(_META_TEMP)
+        ponemah.add("2;0;7;20.0,12:00:02,,34.0")
+        device.start(keyboard_handler="external")
+        assert device._active
+        assert not device._stop
+        assert device.is_open
+        assert device.is_capturing
+        sample = _wait_for_sample(device)
+        assert sample is not None
+        assert _as_sample(sample)["parameters"]["Temperature"] == "34.0"
+        device.stop()
+        resumed = device.data
+        assert resumed is not None
+        assert len(resumed) == 2
+    finally:
+        device.close()

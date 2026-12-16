@@ -16,12 +16,14 @@ class FakePonemah:
     """Accept localhost clients and send frames appended with ``add``.
 
     Each connection sends the current queue, then any frames appended while
-    it stays open. ``close`` stops the listener.
+    it stays open. ``drop_clients`` closes those sockets and keeps listening.
+    ``close`` stops the listener.
     """
 
     def __init__(self) -> None:
         """Bind an ephemeral localhost port and start accepting."""
         self._pending: list[bytes] = []
+        self._clients: list[socket.socket] = []
         self._generation = 0
         self._lock = Lock()
         self._closed = Event()
@@ -45,9 +47,20 @@ class FakePonemah:
             self._pending.clear()
             self._generation += 1
 
+    def drop_clients(self) -> None:
+        """Close accepted sockets without stopping the listener."""
+        with self._lock:
+            clients = list(self._clients)
+        for conn in clients:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def close(self) -> None:
         """Stop accepting connections."""
         self._closed.set()
+        self.drop_clients()
         try:
             self._listener.close()
         except OSError:
@@ -66,6 +79,8 @@ class FakePonemah:
     def _serve(self, conn: socket.socket) -> None:
         sent = 0
         generation = 0
+        with self._lock:
+            self._clients.append(conn)
         try:
             with conn:
                 while not self._closed.is_set():
@@ -82,3 +97,7 @@ class FakePonemah:
                         conn.sendall(packet)
         except OSError:
             return
+        finally:
+            with self._lock:
+                if conn in self._clients:
+                    self._clients.remove(conn)
