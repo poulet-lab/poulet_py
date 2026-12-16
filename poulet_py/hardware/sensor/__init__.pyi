@@ -1,3 +1,9 @@
-from .soho import Soho
+from .soho import Soho, SohoChannel, SohoSample, open_ponemah, test_ponemah_connection
 
-__all__ = ["Soho"]
+__all__ = [
+    "Soho",
+    "SohoChannel",
+    "SohoSample",
+    "open_ponemah",
+    "test_ponemah_connection",
+]

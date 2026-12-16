@@ -1,6 +1,6 @@
 from .camera import DCAM, DCAMPROP, BaslerCamera, GenericUSBCamera, GenieCamera, Lepton
 from .common import SAMPLE_SPEC, AcquisitionType, BaseHardware, BaseStimulator
-from .sensor import Soho
+from .sensor import Soho, SohoChannel, SohoSample, open_ponemah, test_ponemah_connection
 from .stimulator import (
     TCS,
     Arduino,
@@ -45,5 +45,9 @@ __all__ = [
     "NIDigitalOutputChannel",
     "NIDigitalOutputTask",
     "Soho",
+    "SohoChannel",
+    "SohoSample",
     "TCSCommand",
+    "open_ponemah",
+    "test_ponemah_connection",
 ]

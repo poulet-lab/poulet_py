@@ -79,7 +79,7 @@ camera = [
 ]
 
 sensor = ["poulet_py[soho]"]
-soho = ["pandas<=3.1.2"]
+soho = ["numpy<=2.5.5", "pandas<=3.1.2"]
 
 stimulator = ["poulet_py[ni, qst, arduino, julabo, drv2605]"]
 ni = ["nidaqmx<=1.7.0"]
@@ -223,6 +223,7 @@ ignore = ["ISC001", "EM101", "EM102", "ARG002"]
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["E402"]
 "**/{tests,docs,tools}/*" = ["E402", "PLR2004", "S101", "TID252"]
+"poulet_py/utils/ponemah.py" = ["S603", "S607"]
 
 [tool.ruff.format]
 docstring-code-format = true
