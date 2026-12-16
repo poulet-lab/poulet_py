@@ -14,7 +14,12 @@ try:
     from serial.threaded import ReaderThread
 
     from poulet_py import LOGGER
-    from poulet_py.hardware import SAMPLE_SPEC, BaseHardware, BaseStimulator
+    from poulet_py.hardware import (
+        SAMPLE_SPEC,
+        AcquisitionType,
+        BaseHardware,
+        BaseStimulator,
+    )
     from poulet_py.hardware.stimulator.julabo.commands import JulaboCommand
     from poulet_py.stimulus import BaseStimulus, JulaboStimulus
 except ImportError as e:
@@ -181,6 +186,8 @@ class JulaboChiller(BaseHardware, BaseStimulator):
         BaseStimulator._open(self)
 
     def _close(self) -> None:
+        if self.acquisition_type == AcquisitionType.FINITE and self.is_capturing:
+            self.stop_capture()
         BaseStimulator._close(self)
         self._close_serial()
 

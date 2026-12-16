@@ -261,6 +261,22 @@ def test_finite_read_requires_capture(opened: JulaboChiller, rig: _Rig) -> None:
         opened.read_many_sample(buffer, n=1)
 
 
+def test_finite_capture_stops_across_reopen(opened: JulaboChiller, rig: _Rig) -> None:
+    opened.start_capture()
+    assert opened.is_capturing
+    opened.close()
+    assert not opened.is_open
+    assert not opened.is_capturing
+    opened.open()
+    try:
+        assert opened.is_open
+        assert not opened.is_capturing
+        assert rig.readers[-1].written == []
+        assert opened.read_sample() is None
+    finally:
+        opened.close()
+
+
 def test_finite_capture_sample(opened: JulaboChiller) -> None:
     opened.start_capture()
     sample = opened.read_sample()
