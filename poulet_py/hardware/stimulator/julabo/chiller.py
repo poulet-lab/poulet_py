@@ -88,8 +88,8 @@ class JulaboChiller(BaseHardware, BaseStimulator):
 
     Call ``open`` before sending commands, and ``close`` or ``close_port``
     when finished. The port is 9600 8N1. A reader thread queues each reply.
-    ``get_temperature`` returns the raw bath-temperature string. While capture
-    is running, the same reading is also stored in the hardware buffer.
+    Capture polls the bath temperature into the ring buffer.
+    ``get_temperature`` is separate: it returns the legacy raw string.
     ``start`` and ``stop`` turn the circulator on and off. A
     ``JulaboStimulus`` writes a working-temperature setpoint and does not
     change the circulator state.
