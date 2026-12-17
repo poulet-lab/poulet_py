@@ -12,4 +12,5 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
+   poulet_py.hardware.sensor.ina228
    poulet_py.hardware.sensor.soho
