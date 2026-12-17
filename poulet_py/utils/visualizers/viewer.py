@@ -85,7 +85,13 @@ class _Clip(NamedTuple):
 
 
 def _dtype_range(value_dtype: np_dtype[Any]) -> tuple[float, float]:
-    """Default display range: integers 0..max, floats and bool 0..1."""
+    """Default display range: integers 0..max, floats and bool 0..1.
+
+    Parameters
+    ----------
+    value_dtype : dtype
+        NumPy dtype of one frame.
+    """
     if value_dtype.kind in "iu":
         return 0.0, float(iinfo(value_dtype).max)
     return 0.0, 1.0
@@ -97,10 +103,18 @@ def _to_texture(
     low: float,
     high: float,
 ) -> None:
-    """Scale ``frame`` from ``[low, high]`` into ``rgb`` as float32 in ``[0, 1]``.
+    """Scale ``frame`` into ``rgb`` as float32 in ``[0, 1]``.
 
-    ``frame`` is ``(H, W, 1)`` or ``(H, W, 3)``. ``rgb`` is an ``(H, W, 3)``
-    view. The write is in place. Non-finite float pixels become black.
+    Parameters
+    ----------
+    frame : ndarray
+        ``(H, W, 1)`` or ``(H, W, 3)``. Non-finite float pixels become black.
+    rgb : ndarray
+        ``(H, W, 3)`` view. The write is in place.
+    low : float
+        Value mapped to black.
+    high : float
+        Value mapped to white.
     """
     copyto(rgb, frame, casting="unsafe")
     if low != 0.0:
@@ -206,7 +220,14 @@ class _Panel:
         self._y_axis = add_plot_axis(mvYAxis, parent=self.plot, invert=True, **decor)
 
     def feed(self, clip: _Clip) -> None:
-        """Queue frames from one packet. Live mode keeps only the newest."""
+        """Queue frames from one packet. Live mode keeps only the newest.
+
+        Parameters
+        ----------
+        clip : _Clip
+            Frames already checked by ``add_data``, plus the stride used
+            when the image was larger than ``max_pixels``.
+        """
         frames = clip.frames[-1:] if self.cfg.fps is None else clip.frames
         for frame in frames:
             self._pending.append((frame, clip.step))
@@ -220,8 +241,12 @@ class _Panel:
     def update(self, now: float) -> None:
         """Upload the frame that is due.
 
-        Live mode shows the newest frame. Paced mode shows the last frame
-        whose deadline has passed, and restarts the clock after a gap.
+        Parameters
+        ----------
+        now : float
+            Shared frame clock, in seconds. Live mode shows the newest
+            frame. Paced mode shows the last frame whose deadline has
+            passed, and restarts the clock after a gap.
         """
         if not self._pending:
             self._idle = True
@@ -367,6 +392,8 @@ class Viewer(BaseVisualizer[dict[str, _Clip]]):
     because a panel is a single image.
     """
 
+    title: str = Field(default="Viewer")
+
     fps: float | None = Field(
         default=None,
         gt=0,
@@ -450,12 +477,8 @@ class Viewer(BaseVisualizer[dict[str, _Clip]]):
         return True
 
     def _drain_queue(self) -> dict[str, list[_Clip]]:
-        queue = self._queue
-        if queue is None:
-            raise RuntimeError("No queue has been assigned")
         grouped: dict[str, list[_Clip]] = {}
-        while not queue.empty():
-            packet = queue.get_nowait()[1]
+        for packet in self._iter_ready_packets():
             for key, entry in packet.items():
                 grouped.setdefault(key, []).append(entry)
         return grouped

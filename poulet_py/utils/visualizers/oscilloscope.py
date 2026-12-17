@@ -135,10 +135,15 @@ class Trace(BaseModel):
     def add(self, x: ndarray[Any, Any], y: ndarray[Any, Any]) -> None:
         """Bin sorted samples into min/max pairs.
 
-        ``x`` is float64 and already sorted. ``y`` is float32. Non-finite
-        values are ignored inside a bin. Samples older than one sweep are
-        dropped. A later sweep overwrites a slot; a later chunk in the
-        same bin merges by min and max.
+        Parameters
+        ----------
+        x : ndarray
+            Sorted float64 sample positions.
+        y : ndarray
+            Float32 values. Non-finite samples are ignored inside a bin.
+            Samples older than one sweep are dropped. A later sweep
+            overwrites a slot; a later chunk in the same bin merges by
+            min and max.
         """
         if x.size == 0:
             return
@@ -219,6 +224,11 @@ class SeriesPanel(BaseModel):
     x_label: str | None = Field(default=None)
     legend: bool = Field(default=True)
     show_x_axis: bool = Field(default=True)
+    show_y_axis: bool = Field(default=True)
+    show_stats: bool = Field(
+        default=False,
+        description="Append the trace count and the latest x to the title.",
+    )
     dark: bool = Field(default=True)
     static: bool = Field(default=False, description="True disables mouse interaction")
     y_lim: tuple[float, float] | None = Field(
@@ -246,6 +256,8 @@ class SeriesPanel(BaseModel):
     _title_pos: tuple[int, int] | None = PrivateAttr(default=None)
     _char_w: float = PrivateAttr(default=7.0)
     _title: Any = PrivateAttr(default=None)
+    _short_name: str = PrivateAttr(default="")
+    _shown_title: str = PrivateAttr(default="")
 
     @property
     def plot(self) -> Any:
@@ -277,9 +289,15 @@ class SeriesPanel(BaseModel):
             label=self.x_label or "",
             parent=self.plot,
             no_tick_labels=not self.show_x_axis,
+            no_tick_marks=not self.show_x_axis,
             no_label=not self.show_x_axis,
         )
-        self._y_axis = add_plot_axis(mvYAxis, parent=self.plot)
+        self._y_axis = add_plot_axis(
+            mvYAxis,
+            parent=self.plot,
+            no_tick_labels=not self.show_y_axis,
+            no_tick_marks=not self.show_y_axis,
+        )
         if self.legend:
             add_plot_legend(
                 parent=self._plot,
@@ -297,7 +315,13 @@ class SeriesPanel(BaseModel):
     def feed(self, data: ndarray[Any, Any], labels: list[str]) -> None:
         """Append a structured array (``ts`` plus the trace fields).
 
-        A curve is created the first time its label is seen.
+        Parameters
+        ----------
+        data : ndarray
+            Structured samples. The ``ts`` field is x.
+        labels : list of str
+            Trace fields to draw. A curve is created the first time a
+            label is seen.
         """
         timestamps = asarray(data["ts"], dtype="float64")
         for label in labels:
@@ -308,8 +332,11 @@ class SeriesPanel(BaseModel):
     def update(self, now: float) -> None:
         """Redraw dirty curves, follow Y, and move the cursor.
 
-        ``now`` is the shared frame clock. The sweep does not use it.
-        Nothing is drawn until the first ``feed``.
+        Parameters
+        ----------
+        now : float
+            Shared frame clock, in seconds. The sweep does not use it.
+            Nothing is drawn until the first ``feed``.
         """
         del now
         if not self._buffers:
@@ -334,8 +361,15 @@ class SeriesPanel(BaseModel):
             set_value(self._cursor, [[x_latest % self.duration]])
 
     def tick(self, now: float) -> None:
-        """Keep the title in place, release locked axes, and notice a user Y change."""
+        """Keep the title in place, release locked axes, and notice a user Y change.
+
+        Parameters
+        ----------
+        now : float
+            Shared frame clock, in seconds. The sweep does not use it.
+        """
         del now
+        self._refresh_title()
         self._place_title()
         if self.static:
             return
@@ -371,8 +405,19 @@ class SeriesPanel(BaseModel):
         self._follow_fit(force=True)
 
     def set_show_x_axis(self, *, show: bool) -> None:
-        """Show or hide the x ticks and label. Only the bottom panel keeps them."""
-        configure_item(self._x_axis, no_tick_labels=not show, no_label=not show)
+        """Show or hide the x ticks and label.
+
+        Parameters
+        ----------
+        show : bool
+            True draws the time ticks. Only the bottom panel keeps them.
+        """
+        configure_item(
+            self._x_axis,
+            no_tick_labels=not show,
+            no_tick_marks=not show,
+            no_label=not show,
+        )
 
     def _lock_x(self) -> None:
         set_axis_limits(self._x_axis, 0, self.duration)
@@ -431,12 +476,29 @@ class SeriesPanel(BaseModel):
             short = self.name
         else:
             short = self.name[: limit - 3] + "..."
+        self._short_name = short
+        self._shown_title = short
         text_size = get_text_size("0")
         self._char_w = float(text_size[0] if text_size else 7.0)
         self._title = add_text(short, parent=self.overlay, pos=(0, 0))
         if short != self.name:
             with tooltip(self._title):
                 add_text(self.name)
+
+    def _refresh_title(self) -> None:
+        """Show the trace count and latest x when ``show_stats`` is set."""
+        text = self._short_name
+        if self.show_stats and self._buffers:
+            count = len(self._buffers)
+            latest = max(buf.x_latest for buf in self._buffers.values())
+            if isfinite(latest):
+                text = f"{self._short_name}  {count} tr  {latest:.3g}"
+            else:
+                text = f"{self._short_name}  {count} tr"
+        if text == self._shown_title:
+            return
+        self._shown_title = text
+        set_value(self._title, text)
 
     def _place_title(self) -> None:
         """Anchor the title to the top-left of the plot, clear of the y ticks.
@@ -462,9 +524,15 @@ class SeriesPanel(BaseModel):
 class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
     """Sweeping line plots for live signals.
 
-    ``add_data`` takes a mapping of dataset name to array. With
-    ``split_traces``, each column gets its own panel. Otherwise each
-    dataset is one panel. X runs from 0 to ``duration`` and wraps.
+    ``add_data`` takes a mapping of dataset name to array. Shape, column
+    count, and dtype are checked in the caller. With ``split_traces``,
+    each column gets its own panel. Otherwise each dataset is one panel.
+    X runs from 0 to ``duration`` and wraps.
+
+    ``show_axes`` draws y ticks on every panel and the time axis on the
+    bottom panel. False hides both axes. ``link_axes`` links x and y
+    across panels. ``show_stats`` adds the trace count and the latest x
+    to each panel title.
     """
 
     title: str = Field(default="Oscilloscope")
@@ -501,8 +569,19 @@ class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
         self,
         data: dict[str, ndarray[Any, Any]],
     ) -> dict[str, ndarray[Any, Any]] | None:
-        """Pass the mapping through. Arrays are checked in the render process."""
-        return data
+        """Check and normalize arrays in the caller.
+
+        A bad shape, column count, or dtype raises ``ValueError`` here.
+        ``None`` means every array was empty.
+        """
+        packet: dict[str, ndarray[Any, Any]] = {}
+        for name, values in data.items():
+            normalized = _normalize(name, values)
+            if normalized is not None:
+                packet[name] = normalized
+        if not packet:
+            return None
+        return packet
 
     def _add_panel(self, name: str) -> bool:
         """Add a sweep panel. The previous bottom panel loses its x axis."""
@@ -513,7 +592,7 @@ class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
                 previous.set_show_x_axis(show=False)
         subplots = self._ensure_subplots(
             len(self._panels) + 1,
-            link_x=True,
+            link_x=self.link_axes,
             link_y=self.link_axes,
         )
         self._panels[name] = SeriesPanel(
@@ -524,6 +603,8 @@ class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
             x_label=self.x_label,
             legend=self.legend,
             show_x_axis=self.show_axes,
+            show_y_axis=self.show_axes,
+            show_stats=self.show_stats,
             dark=self._dark,
             static=not self.interactive,
             y_lim=self.y_lim,
@@ -539,12 +620,8 @@ class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
         return [(f"{key}[{label}]", [label]) for label in labels]
 
     def _drain_queue(self) -> dict[str, ndarray[Any, Any]]:
-        queue = self._queue
-        if queue is None:
-            raise RuntimeError("No queue has been assigned")
         chunks: dict[str, list[ndarray[Any, Any]]] = {}
-        while not queue.empty():
-            packet = queue.get_nowait()[1]
+        for packet in self._iter_ready_packets():
             for key, arr in packet.items():
                 normalized = _normalize(key, arr)
                 if normalized is not None:
@@ -590,6 +667,10 @@ def _from_structured(
     field_names = list(values.dtype.names or ())
     if values.ndim != 1 or len(field_names) < _MIN_COLUMNS:
         raise ValueError(f"{name!r}: structured array needs 1-D data and at least 2 fields")
+    for field in field_names:
+        field_dtype = values.dtype[field]
+        if field_dtype.base.kind not in "biuf":
+            raise ValueError(f"{name!r}: unsupported dtype {field_dtype}")
     labels = field_names[1:]
     timestamps = values[field_names[0]].astype("float64")
     samples = column_stack([values[label].astype("float32") for label in labels])
@@ -602,6 +683,8 @@ def _from_plain(
 ) -> tuple[ndarray[Any, Any], ndarray[Any, Any], list[str]]:
     if values.ndim != _TABLE_NDIM or values.shape[1] < _MIN_COLUMNS:
         raise ValueError(f"{name!r}: expected shape (n, 1 + m) with x in column 0")
+    if values.dtype.kind not in "biuf":
+        raise ValueError(f"{name!r}: unsupported dtype {values.dtype}")
     timestamps = values[:, 0].astype("float64")
     samples = values[:, 1:].astype("float32")
     labels = [str(index) for index in range(1, values.shape[1])]
