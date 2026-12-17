@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from os import chdir, getcwd
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,7 +28,7 @@ class TestSanitizePath:
     def test_add_timestamp(self):
         """Should prepend timestamp to last component when requested"""
         result = sanitize_path("path/to/file.txt", add_timestamp=True)
-        assert str(result) == f"path/to/{datetime.now(timezone.utc).strftime('%Y%m%d')}_file.txt"
+        assert str(result) == f"path/to/{datetime.now(UTC).strftime('%Y%m%d')}_file.txt"
 
     def test_path_object_input(self):
         """Should work with Path objects as input"""

@@ -2,9 +2,9 @@ from datetime import UTC, datetime
 from json import dumps
 from os import environ
 from pathlib import Path
+from tomllib import load
 
 from requests import get
-from tomllib import load
 
 
 def get_rtd_versions(project: str) -> list[dict[str, str | bool]]:
