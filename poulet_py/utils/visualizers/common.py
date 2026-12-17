@@ -7,6 +7,7 @@ queue after ``_prepare_packet``.
 
 try:
     from abc import abstractmethod
+    from collections.abc import Iterator
     from math import ceil, sqrt
     from multiprocessing import Event, get_context
     from multiprocessing.context import SpawnProcess
@@ -225,12 +226,21 @@ class BaseVisualizer[PacketT](BaseClass):
     )
     link_axes: bool = Field(
         default=False,
-        description="Link zoom and pan across panels.",
+        description="Link x and y zoom and pan across panels.",
     )
-    show_axes: bool = Field(default=True, description="Draw axis ticks")
+    show_axes: bool = Field(
+        default=True,
+        description=(
+            "Draw x and y ticks. False hides both. The oscilloscope still "
+            "keeps the time axis on the bottom panel when this is true."
+        ),
+    )
     show_stats: bool = Field(
         default=True,
-        description="Frame size and display rate in a viewer panel title",
+        description=(
+            "Viewer panels show size and display rate. Oscilloscope panels "
+            "show the trace count and the latest x."
+        ),
     )
     legend: bool = Field(default=True, description="Name the traces of each panel")
     interactive: bool = Field(
@@ -278,19 +288,36 @@ class BaseVisualizer[PacketT](BaseClass):
 
     @property
     def is_open(self) -> bool:
-        """True while the render process is alive and has not been stopped."""
-        process = self._process
-        if process is None or not process.is_alive():
+        """True while the window is open and the render process has not died.
+
+        A dead child clears ``_is_open``, so ``_ensure_open`` sees the same
+        state as this property.
+        """
+        if not self._is_open:
             return False
-        return self._active and not self._stop.is_set()
+        process = self._process
+        if process is not None and (not process.is_alive() or self._stop.is_set()):
+            self._is_open = False
+        return self._is_open
+
+    def _ensure_open(self) -> None:
+        """Raise when the window is not open.
+
+        The check goes through ``is_open``, which drops ``_is_open`` if the
+        child has died.
+        """
+        if not self.is_open:
+            raise RuntimeError(f"{type(self).__name__} is not open. Call open() first.")
+        self._raise_pending_error()
 
     def open(self, timeout: float = _OPEN_TIMEOUT) -> None:
         """Start the window in a spawn process and wait until it is ready.
 
         Parameters
         ----------
-        timeout:
+        timeout : float, optional
             Seconds to wait for the child to report that the window is up.
+            Default is 15.
 
         Raises
         ------
@@ -301,14 +328,21 @@ class BaseVisualizer[PacketT](BaseClass):
         if self.is_open:
             return
         self._prepare_session()
-        self._start_process()
-        self._wait_until_ready(timeout)
+        try:
+            self._start_process()
+            self._wait_until_ready(timeout)
+        except Exception:
+            self.close()
+            raise
+        self._is_open = True
 
     def close(self) -> None:
         """Ask the render process to exit, and terminate it if it is still alive."""
         self._stop.set()
-        process = self._process
         self._active = False
+        self._is_open = False
+        process = self._process
+        self._process = None
         if process is None:
             return
         process.join(_PROCESS_JOIN_SECONDS)
@@ -320,7 +354,6 @@ class BaseVisualizer[PacketT](BaseClass):
             )
             process.terminate()
             process.join(_PROCESS_JOIN_SECONDS)
-        self._process = None
 
     def reset_view(self) -> None:
         """Ask the render process to restore every panel on its next frame."""
@@ -329,17 +362,29 @@ class BaseVisualizer[PacketT](BaseClass):
     def add_data(self, data: dict[str, ndarray[Any, Any]]) -> bool:
         """Queue one packet.
 
-        Returns False once the window has closed. Raises if ``open`` was
-        never called, or if the subclass rejects the packet.
+        Parameters
+        ----------
+        data : dict of ndarray
+            Dataset name to array. Shape and dtype are checked here.
+
+        Returns
+        -------
+        bool
+            False when the window is not open. A full queue drops the
+            oldest packet and still queues this one.
+
+        Raises
+        ------
+        ValueError
+            The packet shape, columns, or dtype is not valid.
         """
-        if not self._started:
-            raise RuntimeError(f"{type(self).__name__} needs to be opened first")
         packet = self._prepare_packet(data)
-        if self._input_closed():
+        if not self.is_open:
             return False
         if packet is None:
             return True
-        return self._enqueue(packet)
+        self._enqueue(packet)
+        return self.is_open
 
     def _prepare_session(self) -> None:
         self._started = True
@@ -407,6 +452,8 @@ class BaseVisualizer[PacketT](BaseClass):
         if error is not None:
             kind, message = error
             return f"{type(self).__name__} failed to start: {kind}: {message}"
+        if self._stop.is_set():
+            return f"{type(self).__name__} stopped during startup"
         process = self._process
         if process is not None and not process.is_alive():
             return f"{type(self).__name__} exited during startup"
@@ -421,33 +468,36 @@ class BaseVisualizer[PacketT](BaseClass):
         except Empty:
             return None
 
-    def _input_closed(self) -> bool:
-        if self._stop.is_set():
-            return True
-        process = self._process
-        return process is not None and not process.is_alive()
-
-    def _enqueue(self, packet: PacketT) -> bool:
+    def _enqueue(self, packet: PacketT) -> None:
         """Keep the newest packet. A full queue drops the oldest one first.
 
-        ``multiprocessing.Queue`` only reports ``Full`` from its semaphore,
-        and the pipe can lag that by a moment, so the drop is retried until
-        a packet is actually removed.
+        ``multiprocessing.Queue`` reports ``Full`` from its semaphore while
+        the pipe can still be empty, so the drop is retried. This returns
+        only after the packet is queued or the window has closed.
         """
         queue = self._queue
         if queue is None:
-            return False
+            return
         item = (monotonic_ns(), packet)
-        try:
-            queue.put_nowait(item)
-        except Full:
-            if not self._drop_oldest(queue):
-                return False
+        while self.is_open:
             try:
                 queue.put_nowait(item)
+                return
             except Full:
-                return False
-        return True
+                if not self._drop_oldest(queue):
+                    sleep(_DROP_PAUSE_SECONDS)
+
+    def _iter_ready_packets(self) -> Iterator[PacketT]:
+        """Yield queued packets. ``Empty`` means this frame has no more data."""
+        queue = self._queue
+        if queue is None:
+            raise RuntimeError("No queue has been assigned")
+        while True:
+            try:
+                packet = queue.get_nowait()[1]
+            except Empty:
+                return
+            yield packet
 
     def _drop_oldest(self, queue: Queue[tuple[int, PacketT]]) -> bool:
         for _attempt in range(_DROP_ATTEMPTS):
