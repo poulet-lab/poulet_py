@@ -1,5 +1,6 @@
 try:
     from abc import ABC, abstractmethod
+    from collections.abc import Callable, Sequence
     from enum import StrEnum
     from threading import Condition, Event, Lock, Thread
     from time import monotonic_ns
@@ -291,7 +292,8 @@ class BaseHardware(BaseClass, ABC):
 
 
 class BaseStimulator(BaseClass):
-    _stimulus: BaseStimulus | None = PrivateAttr(default=None)
+    _stimuli: list[BaseStimulus] = PrivateAttr(default_factory=list)
+    _workers: list[tuple[BaseStimulus, Thread]] = PrivateAttr(default_factory=list)
     _lock: Lock = PrivateAttr(default_factory=Lock)
     _wake: Event = PrivateAttr(default_factory=Event)
     _shutdown: Event = PrivateAttr(default_factory=Event)
@@ -299,8 +301,7 @@ class BaseStimulator(BaseClass):
 
     @property
     def stimulus_running(self) -> bool:
-        stimulus = self._stimulus
-        return stimulus is not None and stimulus.running
+        return any(s.running for s in self._stimuli)
 
     def _validate_stimulus(self, stimulus: BaseStimulus) -> BaseStimulus | None:
         "Optional stimulus validation"
@@ -334,127 +335,106 @@ class BaseStimulator(BaseClass):
         self._is_open = False
         self._close()
 
-    def start_stimulus(self, stimulus: BaseStimulus, *, wait: bool = False) -> None:
+    def start_stimuli(self, stimuli: Sequence[BaseStimulus], *, wait: bool = False) -> None:
         self._ensure_open()
 
-        st = self._validate_stimulus(stimulus)
-        if st is None:
+        valid = [st for s in stimuli if (st := self._validate_stimulus(s)) is not None]
+        if not valid:
             return
 
         with self._lock:
-            if self.stimulus_running:
+            if any(s.running for s in valid):
                 raise RuntimeError(f"{type(self).__name__} Stimulus already running")
 
+            for st, w in self._workers:
+                if not st.running:
+                    w.join(5.0)
+                    if w.is_alive():
+                        raise RuntimeError(f"{type(self).__name__} Stimulus cleanup timed out")
+
+            prepared: list[BaseStimulus] = []
             try:
-                self._prepare_stimulus(st)
+                for st in valid:
+                    prepared.append(st)
+                    self._prepare_stimulus(st)
             except BaseException:
-                self._cleanup_stimulus(st)
+                for st in prepared:
+                    self._cleanup_stimulus(st)
                 raise
 
-            st.start()
-            self._stimulus = st
-            self._wake.set()
+            for st in valid:
+                st.start()
+
+            self._stimuli = [s for s in self._stimuli if s.running] + valid
+            self._workers = [(s, w) for s, w in self._workers if w.is_alive()]
+            for st in valid:
+                w = Thread(
+                    target=self._stimulus_worker,
+                    args=(st,),
+                    daemon=True,
+                    name=f"{type(self).__name__} stimulus {getattr(st, 'name', '')}",
+                )
+                self._workers.append((st, w))
+                w.start()
 
         if wait:
             self.wait_stimulus()
 
     def stop_stimulus(self, timeout: float | None = None) -> None:
-        stimulus = self._stimulus
-        if stimulus is None or not stimulus.running:
-            return
+        for st in [s for s in self._stimuli if s.running]:
+            st.stop()
 
-        stimulus.stop()
-
-        if not stimulus.wait_finished(timeout):
-            LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
+        for st in self._stimuli:
+            if not st.wait_finished(timeout):
+                LOGGER.warning(f"{type(self).__name__} _run_stimulus did not return after stop")
 
     def wait_stimulus(self, timeout: float | None = None) -> bool:
-        stimulus = self._stimulus
-        if stimulus is None:
-            return True
-
-        finished = stimulus.wait_finished(timeout)
+        finished = all(st.wait_finished(timeout) for st in self._stimuli)
         if finished:
             self._raise_pending_error()
-
         return finished
 
-    def pause_stimulus(self) -> bool:
-        stimulus = self._stimulus
-        return stimulus is not None and stimulus.pause()
+    def pause_stimulus(self, stimulus: BaseStimulus | None = None) -> bool:
+        return self._apply(lambda s: s.pause(), stimulus)
 
-    def resume_stimulus(self) -> bool:
-        stimulus = self._stimulus
-        return stimulus is not None and stimulus.resume()
+    def resume_stimulus(self, stimulus: BaseStimulus | None = None) -> bool:
+        return self._apply(lambda s: s.resume(), stimulus)
 
-    def restart_stimulus(self) -> bool:
-        stimulus = self._stimulus
-        return stimulus is not None and stimulus.restart()
+    def restart_stimulus(self, stimulus: BaseStimulus | None = None) -> bool:
+        return self._apply(lambda s: s.restart(), stimulus)
 
-    def delay_stimulus(self, ms: int) -> bool:
-        stimulus = self._stimulus
-        return stimulus is not None and stimulus.delay(ms)
+    def delay_stimulus(self, ms: int, stimulus: BaseStimulus | None = None) -> bool:
+        return self._apply(lambda s: s.delay(ms), stimulus)
+
+    def _apply(self, fn: Callable[[BaseStimulus], bool], stimulus: BaseStimulus | None) -> bool:
+        targets = [stimulus] if stimulus is not None else list(self._stimuli)
+        return bool(targets) and all(fn(s) for s in targets)
 
     def _open(self) -> None:
-        try:
-            self._start_stimulus_thread()
-        except Exception as e:
-            self._close()
-            raise RuntimeError(f"{type(self).__name__} Failed to open") from e
+        self._stimuli.clear()
+        self._workers.clear()
 
     def _close(self) -> None:
         self.stop_stimulus(timeout=5.0)
-        self._stop_stimulus_thread()
+        for _, w in self._workers:
+            w.join(5.0)
+        self._workers.clear()
 
-    def _start_stimulus_thread(self) -> None:
-        self._wake = Event()
-        self._shutdown = Event()
-        self._thread = Thread(
-            target=self._stimulus_thread_func,
-            args=(self._wake, self._shutdown),
-            daemon=True,
-            name=f"{type(self).__name__} stimulus thread",
-        )
-        self._thread.start()
-
-    def _stop_stimulus_thread(self, timeout: float = 5.0) -> None:
-        thread = self._thread
-        if thread is None:
-            return
-
-        self._shutdown.set()
-        self._wake.set()
-
-        thread.join(timeout)
-        if thread.is_alive():
-            LOGGER.warning(f"{type(self).__name__} Stimulus thread did not stop gracefully")
-        self._thread = None
-
-    def _stimulus_thread_func(self, wake: Event, shutdown: Event) -> None:
-        while True:
-            wake.wait()
-            wake.clear()
-            if shutdown.is_set():
-                break
-
-            stimulus = self._stimulus
-            if stimulus is None or not stimulus.running:
-                continue
-
+    def _stimulus_worker(self, stimulus: BaseStimulus) -> None:
+        try:
+            self._execute(stimulus)
+        except Exception as e:
+            if not stimulus.stopped:
+                LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
+                self._error = e
+        finally:
             try:
-                self._execute(stimulus)
+                self._cleanup_stimulus(stimulus)
             except Exception as e:
-                if not stimulus.stopped:
-                    LOGGER.exception(f"{type(self).__name__} Stimulus execution failed")
-                    self._error = e
+                LOGGER.exception(f"{type(self).__name__} Stimulus cleanup failed")
+                self._error = e
             finally:
-                try:
-                    self._cleanup_stimulus(stimulus)
-                except Exception as e:
-                    LOGGER.exception(f"{type(self).__name__} Stimulus cleanup failed")
-                    self._error = e
-                finally:
-                    stimulus.stop()
+                stimulus.stop()
 
     def _execute(self, stimulus: BaseStimulus) -> None:
         while (phase := stimulus.next()) is not None:
