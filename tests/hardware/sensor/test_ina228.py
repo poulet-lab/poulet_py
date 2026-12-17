@@ -260,9 +260,11 @@ def test_close_then_reopen_finite_and_continuous(bus: FakeI2C) -> None:
         finite.open()
     finally:
         finite.close()
+    assert not finite.is_capturing
     finite.close()
     finite.open()
     try:
+        assert not finite.is_capturing
         again = finite.read_sample()
         assert again is not None
         assert float(again["data"]) == pytest.approx(float(_expected_volts()))

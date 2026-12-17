@@ -264,6 +264,8 @@ class INA228(BaseHardware):
         self._errors = 0
         self._deadline_ns = None
         self._read_error = None
+        # TODO: reset armed finite capture here until common.py does, after PR 223.
+        self._is_capturing = False
         if not self._internal_i2c:
             return
         bus = self._i2c
