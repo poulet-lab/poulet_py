@@ -36,7 +36,7 @@ class HardwareSource(BaseSource):
     def _on_stimuli(self, stimuli: Sequence[BaseStimulus]) -> None:
         if isinstance(self.device, BaseStimulator):
             self.device.start_stimuli(stimuli)
-        #TODO move this to another function?
+        # TODO move this to another function?
         if self.device.acquisition_type == AcquisitionType.FINITE:
             self.device.start_capture()
 

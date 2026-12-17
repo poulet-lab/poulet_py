@@ -327,7 +327,7 @@ type WriterBound = ChannelWriterBase
 
 class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChannelTask[NIChannelT]):
     STIMULUS_TYPES: ClassVar[tuple[type[_NIBaseStimulus], ...]] = ()
-    _CHUNK_SECONDS=0.005
+    _CHUNK_SECONDS = 0.005
     streaming: bool = Field(default=False)
     lookahead_ms: int = Field(default=50, ge=1)
 
