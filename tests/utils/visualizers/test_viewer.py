@@ -1,14 +1,15 @@
 """Viewer frame shapes, scaling, and the queue, without a live window."""
 
 from multiprocessing import get_context
+from multiprocessing.queues import Queue as MpQueue
 from queue import Empty
 from time import monotonic, sleep
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pytest
 
-from poulet_py.utils.visualizers.viewer import Viewer, _dtype_range, _to_texture
+from poulet_py.utils.visualizers.viewer import Viewer, _Clip, _dtype_range, _to_texture
 
 
 def _viewer(
@@ -26,9 +27,12 @@ def _viewer(
     )
 
 
-def test_add_data_before_open_raises() -> None:
-    with pytest.raises(RuntimeError, match="opened"):
-        _viewer().add_data({})
+def test_add_data_before_open_returns_false() -> None:
+    viewer = _viewer()
+    assert viewer.title == "Viewer"
+    assert viewer.add_data({}) is False
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        viewer.add_data({"cam": np.zeros((4, 4), dtype=object)})
 
 
 def test_value_range_must_increase() -> None:
@@ -109,12 +113,17 @@ def test_normalize_empty_and_stride() -> None:
 
 def test_queue_drops_the_oldest_packet() -> None:
     viewer = _viewer(queue_size=1)
-    viewer._started = True
+    viewer._is_open = True
     viewer._queue = get_context("spawn").Queue(maxsize=1)
     viewer._stop = get_context("spawn").Event()
-    assert viewer.add_data({"cam": np.full((4, 4), 1.0, dtype=np.float32)}) is True
-    assert viewer.add_data({"cam": np.full((4, 4), 2.0, dtype=np.float32)}) is True
-    assert viewer._dropped == 1
+    first = np.full((4, 4), 1.0, dtype=np.float32)
+    second = np.full((4, 4), 2.0, dtype=np.float32)
+    third = np.full((4, 4), 3.0, dtype=np.float32)
+    assert viewer.add_data({"cam": first}) is True
+    assert viewer.add_data({"cam": second}) is True
+    assert viewer.add_data({"cam": third}) is True
+    assert viewer.is_open is True
+    assert viewer._dropped >= 1
     queue = viewer._queue
     assert queue is not None
     deadline = monotonic() + 2.0
@@ -126,4 +135,31 @@ def test_queue_drops_the_oldest_packet() -> None:
             if monotonic() >= deadline:
                 raise
             sleep(0.01)
-    assert kept["cam"].frames[0, 0, 0, 0] == 2.0
+    assert kept["cam"].frames[0, 0, 0, 0] == 3.0
+
+
+class _ThenEmpty:
+    """One queued item, then ``queue.Empty`` on every later read."""
+
+    def __init__(self, item: tuple[int, dict[str, object]]) -> None:
+        self._item: tuple[int, dict[str, object]] | None = item
+
+    def get_nowait(self) -> tuple[int, dict[str, object]]:
+        item = self._item
+        if item is None:
+            raise Empty
+        self._item = None
+        return item
+
+
+def test_drain_treats_empty_as_no_more_data() -> None:
+    viewer = _viewer()
+    clip = viewer._normalize("cam", np.full((4, 4), 3.0, dtype=np.float32))
+    assert clip is not None
+    viewer._queue = cast(
+        "MpQueue[tuple[int, dict[str, _Clip]]]",
+        _ThenEmpty((0, {"cam": clip})),
+    )
+    drained = viewer._drain_queue()
+    assert drained["cam"][0].frames[0, 0, 0, 0] == 3.0
+    assert viewer._drain_queue() == {}
