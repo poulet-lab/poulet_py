@@ -1,185 +1,82 @@
-try:
-    from enum import Enum
-    from threading import Event, Thread
-    from time import monotonic_ns
-    from typing import Literal
+"""Session source for a MAX31856 thermocouple amplifier."""
 
-    from adafruit_blinka.microcontroller.generic_linux.rpi_gpio_pin import Pin
-    from adafruit_max31856 import (
-        _MAX31856_FAULT_CJHIGH,
-        _MAX31856_FAULT_CJLOW,
-        _MAX31856_FAULT_CJRANGE,
-        _MAX31856_FAULT_OPEN,
-        _MAX31856_FAULT_OVUV,
-        _MAX31856_FAULT_TCHIGH,
-        _MAX31856_FAULT_TCLOW,
-        _MAX31856_FAULT_TCRANGE,
-        _MAX31856_SR_REG,
-        MAX31856,
-    )
-    from adafruit_max31856 import ThermocoupleType as ThType
-    from board import MISO, MOSI, SCLK
-    from busio import SPI
-    from digitalio import DigitalInOut, Direction
-    from pydantic import ConfigDict, Field, PrivateAttr
+from typing import Any
 
-    from poulet_py import LOGGER, precise_sleep
-    from poulet_py.io import BaseSource
-except ImportError as e:
-    raise ImportError("""
-Missing 'sources' module. Install options:
-- Dedicated:    pip install poulet_py[sources]
-- Module:       pip install poulet_py[io]
-- Full:         pip install poulet_py[all]
-""") from e
+from poulet_py.hardware.sensor.max31856 import MAX31856, ThermocoupleType
+from poulet_py.io.sources.hardware import HardwareSource
+
+__all__ = ["Max31856Source", "ThermocoupleType"]
+
+_DEVICE_FIELDS = frozenset(
+    {
+        "acquisition_type",
+        "averaging",
+        "baud_rate",
+        "cs_pin",
+        "miso",
+        "mosi",
+        "reference_temperature_thresholds",
+        "sclk",
+        "temperature_thresholds",
+        "thermocouple_type",
+    }
+)
 
 
-class ThermocoupleType(int, Enum):
-    B = ThType.B
-    E = ThType.E
-    J = ThType.J
-    K = ThType.K
-    N = ThType.N
-    R = ThType.R
-    S = ThType.S
-    T = ThType.T
-    G8 = ThType.G8
-    G32 = ThType.G32
+class Max31856Source(HardwareSource):
+    """Session source that opens and reads a :class:`MAX31856`.
 
+    Pass ``device``, or pass the amplifier settings directly. Those
+    settings build the device, which is the constructor the previous
+    ``Max31856Source`` accepted. ``buffer_size`` is kept on this source
+    and copied onto a device this source builds.
 
-class Max31856Source(BaseSource):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    Parameters
+    ----------
+    name : str
+        Source name published with each chunk.
+    device : MAX31856, optional
+        Amplifier opened and closed with this source. Built from the
+        other amplifier settings when omitted.
+    buffer_size : int, optional
+        Samples retained by this source. Also applied to a device built
+        here. Default is 100.
+    thermocouple_type, baud_rate, cs_pin, sclk, miso, mosi, averaging : optional
+        Forwarded to :class:`MAX31856` when ``device`` is omitted.
+    temperature_thresholds, reference_temperature_thresholds : optional
+        Fault windows forwarded to the device.
+    acquisition_type : optional
+        Forwarded to the device. The device default is continuous.
+    """
 
-    thermocouple_type: ThermocoupleType = Field(
-        default=ThermocoupleType.K, description="Type of thermocouple"
-    )
-    baud_rate: int = Field(default=500_000, description="SPI clock speed in Hz")
-    cs_pin: Pin | None = Field(default=None, description="SPI chip select pin")
-    sclk: Pin | None = Field(default=SCLK, description="SPI SCLK pin")
-    miso: Pin | None = Field(default=MISO, description="SPI MISO pin")
-    mosi: Pin | None = Field(default=MOSI, description="SPI MOSI pin")
-    averaging: Literal[1, 2, 4, 8, 16] = Field(
-        default=1,
-        description="Number of samples averaged together in each result. No averaging by default",
-    )
-    temperature_thresholds: tuple[float, float] = Field(
-        default=(-2.0, 40.0), description="Thermocouple low/high fault threshold."
-    )
-    reference_temperature_thresholds: tuple[float, float] = Field(
-        default=(-2.0, 40.0), description="Cold junction low/high fault threshold."
-    )
-    spi: SPI | None = PrivateAttr(None)
+    def __init__(
+        self,
+        name: str,
+        device: MAX31856 | None = None,
+        **settings: Any,
+    ) -> None:
+        """Build ``device`` from amplifier settings when it was not passed.
 
-    _internal_spi: bool = PrivateAttr(default=False)
-    _cs: DigitalInOut | None = PrivateAttr(default=None)
-    _max31856: MAX31856 = PrivateAttr()
-
-    _acquisition_thread: Thread = PrivateAttr()
-    _stop_acquisition_event: Event = PrivateAttr(default_factory=Event)
-
-    def _set_buffer_dtype(self):
-        self._source_buffer_dtype = [
-            ("timestamp", "uint64"),
-            ("temperature", "float32"),
-            ("reference", "float32"),
-            ("faults", "uint8"),
-        ]
-
-    def _open(self):
-        try:
-            if self.spi is None:
-                self._spi = SPI(self.sclk, self.mosi, self.miso)
-                self._internal_spi = True
-
-            if self.cs_pin:
-                self._cs = DigitalInOut(self.cs_pin)
-                self._cs.direction = Direction.OUTPUT
-
-            self._max31856 = MAX31856(
-                self._spi,
-                self._cs,
-                thermocouple_type=self.thermocouple_type,
-                baudrate=self.baud_rate,
-            )
-            self._max31856.temperature_thresholds = self.temperature_thresholds
-            self._max31856.reference_temperature_thresholds = self.reference_temperature_thresholds
-        except Exception as e:
-            raise RuntimeError(f"Failed to initialize MAX31856: {e}") from e
-
-        self._start_acquisition_thread()
-
-    def _close(self):
-        """Close the SPI device and stop acquisition thread."""
-        self._stop_acquisition_event.set()
-
-        if self._acquisition_thread and self._acquisition_thread.is_alive():
-            self._acquisition_thread.join(timeout=2.0)
-            if self._acquisition_thread.is_alive():
-                LOGGER.warning("MAX31856: Acquisition thread is still alive after closure")
-
-        del self._acquisition_thread
-        del self._max31856
-
-        if self._cs:
-            self._cs.deinit()
-
-        if self._spi and self._internal_spi:
-            self._spi.deinit()
-
-    def _fire(self) -> bool:
-        precise_sleep(self._max_stimulus_duration_ms / 1000.0)
-        return True
-
-    def _start_acquisition_thread(self):
-        if self._acquisition_thread and self._acquisition_thread.is_alive():
-            return
-
-        self._stop_acquisition_event.clear()
-
-        self._acquisition_thread = Thread(
-            target=self._acquisition_thread_func,
-            daemon=True,
-            name=f"MAX31856-Acquisition-{self.name}",
-        )
-        self._acquisition_thread.start()
-
-    def _acquisition_thread_func(self):
-        while not self._stop_acquisition_event.is_set():
-            try:
-                faults = self._max31856._read_register(_MAX31856_SR_REG, 1)[0]
-                self._max31856._perform_one_shot_measurement()
-                timestamp = monotonic_ns()
-                temperature = self._max31856.read_high_res_temp()
-                reference = self._max31856.unpack_reference_temperature()
-
-                self._log_faults(faults)
-                self._write_sample((timestamp, temperature, reference, faults))
-
-                precise_sleep(0.1)
-
-            except Exception as e:
-                LOGGER.error(f"MAX31856 acquisition error: {e}")
-                break
-
-    @staticmethod
-    def _log_faults(faults: int):
-        if faults:
-            fault_msgs = []
-            if faults & _MAX31856_FAULT_CJRANGE:
-                fault_msgs.append("cj_range")
-            if faults & _MAX31856_FAULT_TCRANGE:
-                fault_msgs.append("tc_range")
-            if faults & _MAX31856_FAULT_CJHIGH:
-                fault_msgs.append("cj_high")
-            if faults & _MAX31856_FAULT_CJLOW:
-                fault_msgs.append("cj_low")
-            if faults & _MAX31856_FAULT_TCHIGH:
-                fault_msgs.append("tc_high")
-            if faults & _MAX31856_FAULT_TCLOW:
-                fault_msgs.append("tc_low")
-            if faults & _MAX31856_FAULT_OVUV:
-                fault_msgs.append("voltage")
-            if faults & _MAX31856_FAULT_OPEN:
-                fault_msgs.append("open_tc")
-
-            LOGGER.warning("MAX31856 faults: %s", ", ".join(fault_msgs))
+        Parameters
+        ----------
+        name : str
+            Source name published with each chunk.
+        device : MAX31856 or None, optional
+            Amplifier to open with this source. Built from ``settings``
+            when omitted.
+        **settings : Any
+            Source fields and, when ``device`` is omitted, amplifier
+            settings. ``buffer_size`` is applied to both.
+        """
+        device_settings: dict[str, Any] = {}
+        for key in list(settings):
+            if key in _DEVICE_FIELDS:
+                device_settings[key] = settings.pop(key)
+        if device is None:
+            if "buffer_size" in settings:
+                device_settings["buffer_size"] = settings["buffer_size"]
+            device = MAX31856(**device_settings)
+        elif device_settings:
+            names = ", ".join(sorted(device_settings))
+            raise ValueError(f"Max31856Source received device and amplifier settings: {names}")
+        super().__init__(name=name, device=device, **settings)
