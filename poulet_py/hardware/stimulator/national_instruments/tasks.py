@@ -99,10 +99,12 @@ class _NIBaseTask(BaseModel, ABC):
         if not self._has_started or self._task is None:
             return
 
-        self._task.stop()
-        self._has_started = False
+        try:
+            self._task.stop()
+        finally:
+            self._has_started = False
 
-    def _wait_until_done(self, timeout: float = 10.0) -> None:
+    def _wait_until_done(self, timeout: float = WAIT_INFINITELY) -> None:
         if self._task is None:
             return
 
@@ -137,7 +139,7 @@ class _NIClockTask(_NIBaseTask):
 
         self._set_task()
         if self._task is None:
-            raise
+            raise RuntimeError(f"{self.name}: failed to create task")
 
         self._terminal = f"/{self._device}/Ctr{self.line}InternalOutput"
 
@@ -231,7 +233,7 @@ class _NIInputTask[NIChannelT: NIChannelBound, NIReaderT: ReaderBound](_NIChanne
 
     def _setup_input_stream(self) -> None:
         if self._task is None:
-            raise
+            raise RuntimeError(f"{self.name}: task is not open")
 
         stream = self._task.in_stream
         stream.overwrite = OverwriteMode.OVERWRITE_UNREAD_SAMPLES
@@ -270,7 +272,7 @@ class NIAnalogInputTask(_NIInputTask[NIAnalogInputChannel, AnalogMultiChannelRea
     def _init(self) -> None:
         self._set_task()
         if self._task is None:
-            raise
+            raise RuntimeError(f"{self.name}: failed to create task")
 
         for ch in self.channels:
             self._task.ai_channels.add_ai_voltage_chan(
@@ -295,31 +297,32 @@ class NIDigitalInputTask(_NIInputTask[NIDigitalInputChannel, DigitalMultiChannel
     channels: Sequence[NIDigitalInputChannel] = Field(
         ..., description="List of digital input channel configurations."
     )
-    line_grouping: LineGrouping = Field(
-        default=LineGrouping.CHAN_PER_LINE,
-        description="How to group digital lines (CHAN_PER_LINE or CHAN_FOR_ALL_LINES).",
-    )
 
     _reader: DigitalMultiChannelReader = PrivateAttr()
+    _bit_shifts: ndarray = PrivateAttr()
 
     def _init(self) -> None:
         self._set_task()
         if self._task is None:
-            raise
+            raise RuntimeError(f"{self.name}: failed to create task")
 
         lines = [f"{self._device}/port{c.port}/line{c.line}" for c in self.channels]
         self._task.di_channels.add_di_chan(
-            flatten_channel_string(lines), line_grouping=self.line_grouping
+            flatten_channel_string(lines), line_grouping=LineGrouping.CHAN_PER_LINE
         )
 
         self._cfg_sample_clock()
         self._setup_input_stream()
         self._reader = DigitalMultiChannelReader(self._task.in_stream)
+        self._bit_shifts = array([c.line for c in self.channels], dtype="uint32").reshape(-1, 1)
 
     def _read_into(self, r: ndarray, n: int, timeout: float) -> int:
-        return self._reader.read_many_sample_port_uint32(
+        got = self._reader.read_many_sample_port_uint32(
             r, number_of_samples_per_channel=n, timeout=timeout
         )
+        r[:, :got] >>= self._bit_shifts
+        r[:, :got] &= 1
+        return got
 
 
 type WriterBound = ChannelWriterBase
@@ -327,18 +330,17 @@ type WriterBound = ChannelWriterBase
 
 class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChannelTask[NIChannelT]):
     STIMULUS_TYPES: ClassVar[tuple[type[_NIBaseStimulus], ...]] = ()
-    _CHUNK_SECONDS = 0.005
+
     streaming: bool = Field(default=False)
     lookahead_ms: int = Field(default=50, ge=1)
 
     _data: ndarray = PrivateAttr()
     _cursor: int = PrivateAttr(default=0)
     _n: int = PrivateAttr(default=0)
-    _chunk: int = PrivateAttr(default=0)
     _lookahead_samples: int = PrivateAttr(default=0)
+    _armed: bool = PrivateAttr(default=False)
 
     _modifier: Callable[[ndarray, int], None] | None = PrivateAttr(default=None)
-    _event_registered: bool = PrivateAttr(default=False)
 
     _writer: NIWriterT = PrivateAttr()
 
@@ -376,7 +378,10 @@ class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChann
             raise RuntimeError(f"{self.name}: task is not open")
 
         self._stop()
-        self._unregister_event()
+
+        self._n = 0
+        self._armed = False
+
         self._task.control(TaskMode.TASK_UNRESERVE)
 
         data = stimulus.build(self._clock.rate)
@@ -422,17 +427,18 @@ class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChann
         if self._task is None:
             return
 
-        self._stop()
-        self._unregister_event()
+        try:
+            self._stop()
+        finally:
+            self._armed = False
+            self._task.control(TaskMode.TASK_UNRESERVE)
 
-        self._task.control(TaskMode.TASK_UNRESERVE)
+            del self._task.out_stream.regen_mode
+            del self._task.out_stream.output_buf_size
 
-        del self._task.out_stream.regen_mode
-        del self._task.out_stream.output_buf_size
-
-        self._task.timing.samp_timing_type = SampleTimingType.ON_DEMAND
-        self._task.write(self._zero_values(), auto_start=True)
-        self._task.stop()
+            self._task.timing.samp_timing_type = SampleTimingType.ON_DEMAND
+            self._task.write(self._zero_values(), auto_start=True)
+            self._task.stop()
 
     def _write(self, data: ndarray, timeout: float = WAIT_INFINITELY) -> None:
         if self._task is None:
@@ -447,29 +453,25 @@ class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChann
 
         rate = self._clock.rate
 
-        self._chunk = max(2, int(rate * self._CHUNK_SECONDS) // 2 * 2)
-
         out = self._task.out_stream
 
         out.regen_mode = RegenerationMode.DONT_ALLOW_REGENERATION
 
         if self.streaming:
-            self._lookahead_samples = max(1, round(rate * self.lookahead_ms / 1000))
-
-            initial_size = min(
-                self._n,
-                self._lookahead_samples,
-            )
-            out.output_buf_size = max(1, initial_size)
-
-            self._write_next(initial_size, timeout)
-
+            self._lookahead_samples = max(2, round(rate * self.lookahead_ms / 1000))
         else:
             self._lookahead_samples = self._n
 
-            out.output_buf_size = max(1, self._n)
+        initial_size = min(self._n, self._lookahead_samples)
+        out.output_buf_size = max(1, initial_size)
+        self._write_next(initial_size, timeout)
 
-            self._write_next(self._n, timeout)
+        self._armed = True
+
+    def _rearm(self) -> None:
+        self._task.control(TaskMode.TASK_UNRESERVE)
+        self._cfg_sample_clock(samps_per_chan=self._n)
+        self._write(self._data)
 
     def _write_next(self, count: int, timeout: float) -> None:
         if count <= 0 or self._cursor >= self._n:
@@ -529,75 +531,68 @@ class _NIOutputTask[NIChannelT: NIChannelBound, NIWriterT: WriterBound](_NIChann
         self._producer_stop = None
 
     def _paced_producer(self) -> None:
-        stop = self._producer_stop
-
-        if stop is None:
+        stop, task = self._producer_stop, self._task
+        if stop is None or task is None:
             return
 
+        min_write = max(2, self._lookahead_samples // 10)  # ~5 ms at the default
+
         try:
-            while not stop.is_set():
-                if self._task is None:
-                    break
+            while not stop.is_set() and self._cursor < self._n:
+                ahead = self._cursor - task.out_stream.total_samp_per_chan_generated
+                room = self._lookahead_samples - ahead
 
-                # Number of samples physically generated by the device.
-                generated = self._task.out_stream.total_samp_per_chan_generated
-
-                # Samples already written but not yet generated.
-                ahead = self._cursor - generated
-
-                if ahead < self._lookahead_samples:
-                    available = self._lookahead_samples - ahead
-
-                    count = min(
-                        self._chunk,
-                        available,
-                        self._n - self._cursor,
-                    )
-
-                    if count > 0:
-                        self._write_next(count, timeout=1.0)
-
-                    else:
-                        break
-
+                if room >= min(min_write, self._n - self._cursor):
+                    # Finite timeout: the thread must stay stoppable.
+                    self._write_next(room, timeout=1.0)
                 else:
                     stop.wait(0.001)
-
         except Exception as exc:
             self._producer_error = exc
-            stop.set()
 
     def _start(self) -> None:
-        super()._start()
+        if self._has_started or self._task is None or self._n == 0:
+            return
 
+        if not self._armed:
+            self._rearm()
+
+        super()._start()
+        self._armed = False
         self._start_paced_producer()
 
     def _stop(self) -> None:
-        self._stop_paced_producer()
+        try:
+            try:
+                self._stop_paced_producer()
+            finally:
+                super()._stop()
+        finally:
+            error, self._producer_error = self._producer_error, None
+            if error is not None:
+                raise RuntimeError(f"{self.name}: paced producer failed") from error
 
-        super()._stop()
+    def _wait_until_done(self, timeout: float = WAIT_INFINITELY) -> None:
+        try:
+            super()._wait_until_done(timeout)
+        except Exception:
+            if self._producer_error is not None:
+                raise RuntimeError(f"{self.name}: paced producer failed") from self._producer_error
+            raise
 
-        if self._producer_error is not None:
-            error = self._producer_error
-            self._producer_error = None
-
-            raise RuntimeError(f"{self.name}: paced producer failed") from error
-
-    def _unregister_event(self) -> None:
-        if self._event_registered and self._task is not None:
-            self._task.register_every_n_samples_transferred_from_buffer_event(
-                self._chunk,
-                None,
-            )
-
-            self._event_registered = False
+    def _deinit(self) -> None:
+        try:
+            self._zero_out_output()
+        finally:
+            self._release_task()
 
     def _release_task(self) -> None:
-        self._stop_paced_producer()
-
-        super()._release_task()
-
-        self._event_registered = False
+        try:
+            self._stop_paced_producer()
+        finally:
+            super()._release_task()
+            self._n = 0
+            self._armed = False
 
 
 class NIAnalogOutputTask(_NIOutputTask[NIAnalogOutputChannel, AnalogMultiChannelWriter]):
@@ -639,10 +634,6 @@ class NIDigitalOutputTask(_NIOutputTask[NIDigitalOutputChannel, DigitalMultiChan
     channels: Sequence[NIDigitalOutputChannel] = Field(
         ..., description="List of digital output channel configurations."
     )
-    line_grouping: LineGrouping = Field(
-        default=LineGrouping.CHAN_PER_LINE,
-        description="How to group digital lines (CHAN_PER_LINE or CHAN_FOR_ALL_LINES).",
-    )
 
     _writer: DigitalMultiChannelWriter = PrivateAttr()
     _byte_shifts: ndarray = PrivateAttr()
@@ -654,7 +645,7 @@ class NIDigitalOutputTask(_NIOutputTask[NIDigitalOutputChannel, DigitalMultiChan
 
         lines = [f"{self._device}/port{c.port}/line{c.line}" for c in self.channels]
         self._task.do_channels.add_do_chan(
-            flatten_channel_string(lines), line_grouping=self.line_grouping
+            flatten_channel_string(lines), line_grouping=LineGrouping.CHAN_PER_LINE
         )
 
         self._cfg_sample_clock()

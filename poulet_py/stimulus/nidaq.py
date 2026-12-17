@@ -202,8 +202,10 @@ class NIDigitalBaseStimulus(_NIBaseStimulus):
 
 
 class NIConstantDigitalStimulus(NIDigitalBaseStimulus):
+    active: bool = Field(default=True)
+
     def _generate(self, samples: int, rate: float) -> NDArray[uint32]:
-        y = ones(samples, dtype=uint32)
+        y = ones(samples, dtype=uint32) if self.active else zeros(samples, dtype=uint32)
         return y
 
 
