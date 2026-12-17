@@ -1,5 +1,6 @@
 try:
     from collections.abc import Sequence
+    from threading import Lock
     from time import monotonic_ns
     from typing import Self
 
@@ -16,10 +17,7 @@ try:
         NIAnalogOutputTask,
         NIDigitalInputTask,
         NIDigitalOutputTask,
-        _NIChannelTask,
         _NIClockTask,
-        _NIInputTask,
-        _NIOutputTask,
     )
     from poulet_py.stimulus import BaseStimulus
 except ImportError as e:
@@ -35,7 +33,9 @@ Missing 'nidaq' module. Install options:
 class NIDaQ(BaseHardware, BaseStimulator):
     device: str = Field(..., description='The device name (e.g., "Dev1") used by all tasks.')
     rate: float = Field(..., description="The sampling rate in Hz.")
-    tasks: Sequence[_NIChannelTask] = Field(...)
+    tasks: Sequence[
+        NIAnalogInputTask | NIDigitalInputTask | NIAnalogOutputTask | NIDigitalOutputTask
+    ] = Field(...)
     clock_line: int | tuple[int, int] | None = Field(default=None)
     active_edge: Edge = Field(
         default=Edge.RISING, description="The active edge for sampling (RISING or FALLING)."
@@ -45,14 +45,18 @@ class NIDaQ(BaseHardware, BaseStimulator):
     )
 
     _read_clock_task: _NIClockTask = PrivateAttr()
-    _read_tasks: list[_NIInputTask] = PrivateAttr(default_factory=list)
+    _read_tasks: list[NIAnalogInputTask | NIDigitalInputTask] = PrivateAttr(default_factory=list)
     _write_clock_task: _NIClockTask = PrivateAttr()
-    _write_tasks: list[_NIOutputTask] = PrivateAttr(default_factory=list)
-    _active_outputs: list[_NIOutputTask] = PrivateAttr(default_factory=list)
+    _write_tasks: list[NIAnalogOutputTask | NIDigitalOutputTask] = PrivateAttr(default_factory=list)
 
     _internal_buffer: ndarray = PrivateAttr()
     _ts_buffer: ndarray = PrivateAttr()
-    _armed: bool = PrivateAttr(default=False)
+
+    _claims: dict[int, list[NIAnalogOutputTask | NIDigitalOutputTask]] = PrivateAttr(
+        default_factory=dict
+    )
+    _armed: set[int] = PrivateAttr(default_factory=set)
+    _claims_lock: Lock = PrivateAttr(default_factory=Lock)
 
     @staticmethod
     def get_available_devices() -> Sequence[DeviceCollection]:
@@ -142,23 +146,45 @@ class NIDaQ(BaseHardware, BaseStimulator):
         return stimulus
 
     def _prepare_stimulus(self, stimulus: BaseStimulus) -> None:
-        self._active_outputs = [t for t in self._write_tasks if t._accepts(stimulus)]
+        tasks = [t for t in self._write_tasks if t._accepts(stimulus)]
+
+        with self._claims_lock:
+            busy = {id(t) for ts in self._claims.values() for t in ts}
+
+            if any(id(t) in busy for t in tasks):
+                raise RuntimeError("An output task is already used by another running stimulus")
+
+            if self._write_clock_task.hardware_clock and self._claims:
+                raise RuntimeError(
+                    "With a hardware write clock only one stimulus can run at a time"
+                )
+
+            self._claims[id(stimulus)] = tasks
+
         self._arm_outputs(stimulus)
 
     def _run_stimulus(self, stimulus: BaseStimulus) -> None:
         try:
-            if not self._armed:
+            if id(stimulus) not in self._armed:
                 self._arm_outputs(stimulus)
 
-            self._fire()
+            self._fire(stimulus)
 
-            if not stimulus.wait_phase_end():
+            if not stimulus.wait_state_end():
                 self._wait_hw_done(stimulus)
         finally:
-            self._halt_outputs()
+            self._halt_outputs(stimulus)
 
     def _cleanup_stimulus(self, stimulus: BaseStimulus) -> None:
-        self._halt_outputs()
+        key = id(stimulus)
+        if key not in self._claims:
+            return
+
+        try:
+            self._halt_outputs(stimulus)
+        finally:
+            with self._claims_lock:
+                self._claims.pop(key, None)
 
     def _create_clocks(self) -> None:
         read_line = write_line = None
@@ -202,35 +228,38 @@ class NIDaQ(BaseHardware, BaseStimulator):
             del self._ts_buffer
 
     def _arm_outputs(self, stimulus: BaseStimulus) -> None:
-        n = max(t._prepare(stimulus) for t in self._active_outputs)
-        self._write_clock_task._set_pulse_count(n)
+        tasks = self._claims[id(stimulus)]
+
+        n = max(t._prepare(stimulus) for t in tasks)
 
         if self._write_clock_task.hardware_clock:
-            for t in self._active_outputs:
+            self._write_clock_task._set_pulse_count(n)
+
+            for t in tasks:
                 t._start()
+        self._armed.add(id(stimulus))
 
-        self._armed = True
-
-    def _fire(self) -> None:
+    def _fire(self, stimulus: BaseStimulus) -> None:
         if self._write_clock_task.hardware_clock:
             self._write_clock_task._start()
         else:
-            for t in self._active_outputs:
+            for t in self._claims[id(stimulus)]:
                 t._start()
 
-    def _halt_outputs(self) -> None:
-        self._armed = False
-        self._write_clock_task._stop()
+    def _halt_outputs(self, stimulus: BaseStimulus) -> None:
+        self._armed.discard(id(stimulus))
 
-        for t in self._active_outputs:
+        if self._write_clock_task.hardware_clock:
+            self._write_clock_task._stop()
+
+        for t in self._claims.get(id(stimulus), []):
             t._zero_out_output()
 
     def _wait_hw_done(self, stimulus: BaseStimulus) -> None:
-        tasks = [t._task for t in self._active_outputs]
-        if self._write_clock_task.hardware_clock:
-            tasks.append(self._write_clock_task._task)
+        outs = self._claims.get(id(stimulus), [])
+        clock = self._write_clock_task._task if self._write_clock_task.hardware_clock else None
 
         while not stimulus.interrupted:
-            if all(t is None or t.is_task_done() for t in tasks):
+            if all(t.is_done for t in outs) and (clock is None or clock.is_task_done()):
                 return
             precise_sleep(0.001)

@@ -1,7 +1,7 @@
 try:
     from abc import abstractmethod
     from collections.abc import Sequence
-    from typing import TYPE_CHECKING, Any
+    from typing import Any
 
     from numpy import (
         arange,
@@ -22,13 +22,6 @@ try:
     from pydantic import Field
 
     from poulet_py.stimulus import BaseStimulus
-
-    if TYPE_CHECKING:
-        from poulet_py.hardware.stimulator.national_instruments.tasks import _NIOutputTask
-
-        _TaskType = type[_NIOutputTask]
-    else:
-        _TaskType = type
 except ImportError as e:
     raise ImportError("""
 Missing 'stim' module. Install options:
@@ -39,7 +32,10 @@ Missing 'stim' module. Install options:
 
 
 class _NIBaseStimulus(BaseStimulus):
-    run_on_task: _TaskType | None = Field(default=None)
+    run_on_task: str | None = Field(default=None)
+    run_on_channel: str | None = Field(
+        default=None, description="Channel name to drive; None drives all channels of the task."
+    )
 
     def build(self, rate: float) -> NDArray:
         if rate <= 0:
@@ -52,7 +48,6 @@ class _NIBaseStimulus(BaseStimulus):
                 "produce less than one sample"
             )
         signal = self._generate(samples, rate)
-        signal[-1] = 0
 
         return signal.reshape((1, -1))
 
@@ -207,8 +202,10 @@ class NIDigitalBaseStimulus(_NIBaseStimulus):
 
 
 class NIConstantDigitalStimulus(NIDigitalBaseStimulus):
+    active: bool = Field(default=True)
+
     def _generate(self, samples: int, rate: float) -> NDArray[uint32]:
-        y = ones(samples, dtype=uint32)
+        y = ones(samples, dtype=uint32) if self.active else zeros(samples, dtype=uint32)
         return y
 
 
@@ -252,3 +249,6 @@ class NICompositeStimulus[NIStimulusType: NIStimulusBound](_NIBaseStimulus):
             raise ValueError(f"{type(self).__name__} Sampling rate must be positive")
 
         return concatenate([stim.build(rate) for stim in self.stimuli], axis=0)
+
+    def _generate(self, samples: int, rate: float) -> NDArray:
+        pass

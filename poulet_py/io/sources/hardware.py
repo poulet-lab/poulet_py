@@ -1,4 +1,6 @@
 try:
+    from collections.abc import Sequence
+
     from numpy import ndarray, zeros
     from pydantic import Field, PrivateAttr
 
@@ -31,14 +33,15 @@ class HardwareSource(BaseSource):
     def _close(self) -> None:
         self.device.close()
 
-    def _on_stimulus(self, stimulus: BaseStimulus) -> None:
+    def _on_stimuli(self, stimuli: Sequence[BaseStimulus]) -> None:
         if isinstance(self.device, BaseStimulator):
-            self.device.start_stimulus(stimulus)
+            self.device.start_stimuli(stimuli)
+        # TODO move this to another function?
+        if self.device.acquisition_type == AcquisitionType.FINITE:
+            self.device.start_capture()
 
-            if self.device.acquisition_type == AcquisitionType.FINITE:
-                self.device.start_capture()
-
-                while self.device.stimulus_running:
+            for st in stimuli:
+                while st.running:
                     sample = self.device.read_sample()
 
                     if sample is None:
@@ -47,7 +50,7 @@ class HardwareSource(BaseSource):
 
                     self._write_samples(sample)
 
-                self.device.stop_capture()
+            self.device.stop_capture()
 
     def _continuous_acquisition(self) -> None:
         if self.device.acquisition_type == AcquisitionType.CONTINUOUS:
