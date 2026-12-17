@@ -522,6 +522,87 @@ def test_source_records_edges(bus: FakeBus) -> None:
         source.close()
 
 
+def test_source_rejects_non_finite_acquisition(bus: FakeBus) -> None:
+    finite = DRV2605Source(
+        name="drv2605",
+        i2c=bus,
+        ftdi_latency_ms=None,
+        acquisition_type=AcquisitionType.FINITE,
+    )
+    assert isinstance(finite.device, DRV2605)
+    assert finite.device.acquisition_type is AcquisitionType.FINITE
+    for mode in (AcquisitionType.CONTINUOUS, AcquisitionType.NONE):
+        with pytest.raises(ValueError, match="finite"):
+            DRV2605Source(
+                name="drv2605",
+                i2c=bus,
+                ftdi_latency_ms=None,
+                acquisition_type=mode,
+            )
+
+
+def test_source_drains_a_late_last_edge(bus: FakeBus) -> None:
+    source = DRV2605Source(name="drv2605", i2c=bus, ftdi_latency_ms=None)
+    source.open()
+    device = source.device
+    assert isinstance(device, DRV2605)
+    order: list[str] = []
+    start_capture = device.start_capture
+    start_stimulus = device.start_stimulus
+    original = device.read_sample
+
+    def armed_capture() -> None:
+        order.append("capture")
+        start_capture()
+
+    def armed_stimulus(stimulus: Any, *, wait: bool = False) -> None:
+        order.append("stimulus")
+        start_stimulus(stimulus, wait=wait)
+
+    def read_sample(timeout: float | None = None) -> Any:
+        if device.stimulus_running:
+            return None
+        return original(timeout)
+
+    object.__setattr__(device, "start_capture", armed_capture)
+    object.__setattr__(device, "start_stimulus", armed_stimulus)
+    object.__setattr__(device, "read_sample", read_sample)
+    try:
+        source._on_stimulus(DRV2605Stimulus(drive_voltage=2.0, duration=50))
+        rows = source._buffer[:4]
+        assert order == ["capture", "stimulus"]
+        assert source._buffer_idx == 4
+        assert [float(item) for item in rows["drive_voltage"]] == pytest.approx(
+            [0.0, 2.0, 2.0, 0.0]
+        )
+        assert not device.is_capturing
+    finally:
+        object.__setattr__(device, "start_capture", start_capture)
+        object.__setattr__(device, "start_stimulus", start_stimulus)
+        object.__setattr__(device, "read_sample", original)
+        source.close()
+
+
+def test_source_keeps_the_last_edge_in_a_small_buffer(bus: FakeBus) -> None:
+    source = DRV2605Source(
+        name="drv2605",
+        i2c=bus,
+        ftdi_latency_ms=None,
+        buffer_size=1,
+    )
+    source.open()
+    try:
+        device = source.device
+        assert isinstance(device, DRV2605)
+        source._on_stimulus(DRV2605Stimulus(drive_voltage=2.0, duration=50))
+        assert source._buffer_idx == 4
+        assert float(source._buffer[0]["drive_voltage"]) == pytest.approx(0.0)
+        assert int(source._buffer[0]["drive_value"]) == 0
+        assert not device.is_capturing
+    finally:
+        source.close()
+
+
 def test_legacy_import_paths() -> None:
     assert poulet_py.io.DRV2605Source is poulet_py.io.sources.DRV2605Source
     assert poulet_py.stimulus.DRV2605Stimulus is DRV2605Stimulus
