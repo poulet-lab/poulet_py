@@ -345,15 +345,42 @@ def test_bad_manufacturer_id_closes(quiet_sleep: None) -> None:
 
 def test_repeated_read_errors_stop_the_thread(bus: FakeI2C) -> None:
     bus.fail_vbus = True
-    device = INA228(i2c=bus, sample_rate=10000, ftdi_latency_ms=None)
-    device.open()
+    source = INA228Source(
+        "ina228_mouse",
+        i2c=bus,
+        sample_rate=10000,
+        ftdi_latency_ms=None,
+        buffer_size=8,
+    )
+    source.open()
+    device = source.device
+    assert isinstance(device, INA228)
     try:
         thread = device._acquisition_thread
         thread.join(timeout=2)
         assert not thread.is_alive()
         assert device.is_open
+        assert not device.is_capturing
+        assert device.read_error is not None
+        assert "vbus nack" in str(device.read_error)
+        with pytest.raises(RuntimeError, match="capture stopped"):
+            source._continuous_acquisition()
     finally:
-        device.close()
+        source.close()
+    assert device.read_error is None
+    assert not device.is_capturing
+    bus.fail_vbus = False
+    source.open()
+    try:
+        assert device.is_open
+        assert device.is_capturing
+        assert device.read_error is None
+        deadline = monotonic() + 2
+        while source._buffer_idx == 0 and monotonic() < deadline:
+            source._continuous_acquisition()
+        assert source._buffer_idx > 0
+    finally:
+        source.close()
 
 
 def test_shared_bus_survives_one_close(quiet_sleep: None) -> None:
@@ -402,7 +429,6 @@ def test_source_wrapper_keeps_bus_voltage(bus: FakeI2C) -> None:
         address=0x40,
         buffer_size=8,
         ftdi_latency_ms=None,
-        sample_rate_Hz=50,
     )
     assert isinstance(source, HardwareSource)
     assert isinstance(source.device, INA228)

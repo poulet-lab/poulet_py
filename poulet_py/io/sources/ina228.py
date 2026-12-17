@@ -52,8 +52,9 @@ class INA228Source(HardwareSource):
     chunk into its own buffer as ``timestamp`` and ``bus_voltage``. The
     device ring buffer calls that voltage ``data``. Passing ``device``
     uses that monitor; otherwise one is built from the remaining settings.
-    ``sample_rate`` is the device field. ``sample_rate_Hz`` is not accepted
-    as an alias.
+    ``sample_rate`` is the device field. After repeated read failures the
+    device stops capture and this source raises ``RuntimeError`` instead
+    of an empty ring.
 
     Parameters
     ----------
@@ -132,17 +133,38 @@ class INA228Source(HardwareSource):
     def _continuous_acquisition(self) -> None:
         """Copy samples already in the device ring into ``bus_voltage``.
 
-        ``timeout=0`` so the publish thread is not held until the ring is full.
+        ``timeout=0`` so the publish thread is not held until the ring is
+        full. A capture that stopped on read errors raises ``RuntimeError``.
         """
         if self.device.acquisition_type != AcquisitionType.CONTINUOUS:
             return
+        self._raise_if_capture_failed()
         device_buffer = getattr(self, "_device_buffer", None)
         renamed = getattr(self, "_renamed_buffer", None)
         if device_buffer is None or renamed is None:
             return
-        count = self.device.read_many_sample(data=device_buffer, timeout=0)
+        try:
+            count = self.device.read_many_sample(data=device_buffer, timeout=0)
+        except RuntimeError:
+            self._raise_if_capture_failed()
+            raise
         if count <= 0:
+            self._raise_if_capture_failed()
             return
         renamed["timestamp"][:count] = device_buffer["timestamp"][:count]
         renamed["bus_voltage"][:count] = device_buffer["data"][:count]
         self._write_samples(renamed[:count])
+        self._raise_if_capture_failed()
+
+    def _raise_if_capture_failed(self) -> None:
+        """Raise when repeated read errors have stopped the device."""
+        device = self.device
+        if not isinstance(device, _INA228):
+            return
+        error = device.read_error
+        if error is None:
+            return
+        raise RuntimeError(
+            f"INA228 {device.name} capture stopped after repeated read errors "
+            f"at 0x{device.address:02X}: {error}"
+        ) from error

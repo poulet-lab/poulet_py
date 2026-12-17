@@ -108,7 +108,9 @@ class INA228(BaseHardware):
 
     The ring-buffer field is ``data`` (volts). ``INA228Source`` renames it
     to ``bus_voltage`` for session files. A bus passed to the constructor
-    is shared: this device does not close it.
+    is shared: this device does not close it. Ten consecutive failed reads
+    stop capture, leave the device open, and keep the last exception on
+    ``read_error``. ``close`` then ``open`` starts a new capture.
 
     Parameters
     ----------
@@ -198,6 +200,7 @@ class INA228(BaseHardware):
     _driver: Any | None = PrivateAttr(default=None)
     _errors: int = PrivateAttr(default=0)
     _deadline_ns: int | None = PrivateAttr(default=None)
+    _read_error: Exception | None = PrivateAttr(default=None)
 
     def __init__(self, i2c: object | None = None, **data: Any) -> None:
         """Create a closed monitor.
@@ -215,11 +218,25 @@ class INA228(BaseHardware):
         super().__init__(**data)
         self._i2c = i2c
 
+    @property
+    def read_error(self) -> Exception | None:
+        """Bus read that stopped capture.
+
+        Returns
+        -------
+        Exception or None
+            The last failed read after ten consecutive errors, or None
+            while capture has not stopped for that reason. ``close``
+            clears it.
+        """
+        return self._read_error
+
     def _open(self) -> None:
         """Connect, configure the chip, and reset the sample clock."""
         self._driver = None
         self._errors = 0
         self._deadline_ns = None
+        self._read_error = None
         try:
             bus = self._open_bus()
             self._set_ftdi_latency_timer(bus)
@@ -239,6 +256,7 @@ class INA228(BaseHardware):
         self._driver = None
         self._errors = 0
         self._deadline_ns = None
+        self._read_error = None
         if not self._internal_i2c:
             return
         bus = self._i2c
@@ -346,7 +364,7 @@ class INA228(BaseHardware):
         self._deadline_ns = deadline + period_ns
 
     def _record_read_error(self, error: Exception) -> None:
-        """Count a failed read and stop the acquisition thread after ten."""
+        """Count a failed read and stop capture after ten consecutive errors."""
         self._errors += 1
         LOGGER.warning(
             "INA228 %s acquisition error %d/%d at 0x%02X: %s",
@@ -358,6 +376,10 @@ class INA228(BaseHardware):
         )
         if self._errors < _MAX_READ_ERRORS:
             return
+        self._read_error = error
+        with self._acquisition_condition:
+            self._is_capturing = False
+            self._acquisition_condition.notify_all()
         LOGGER.exception(
             "INA228 %s stopped after repeated errors at 0x%02X",
             self.name,
