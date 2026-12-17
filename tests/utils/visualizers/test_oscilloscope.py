@@ -214,8 +214,9 @@ def test_duration_and_x_label_reach_the_panel() -> None:
         assert dpg.get_item_configuration(panel._x_axis)["no_tick_labels"] is False
         assert dpg.get_item_configuration(panel._y_axis)["no_tick_labels"] is False
         linked = dpg.get_item_configuration(scope._subplots)
-        assert linked["link_all_x"] is False
-        assert linked["link_all_y"] is False
+        assert scope.link_axes is True
+        assert linked["link_all_x"] is True
+        assert linked["link_all_y"] is True
         normalized = _normalize("eeg", np.array([[0.0, 1.0], [1.25, 4.0]]))
         assert normalized is not None
         panel.feed(normalized, labels=["1"])

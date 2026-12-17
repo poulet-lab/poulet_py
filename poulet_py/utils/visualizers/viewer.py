@@ -388,7 +388,8 @@ class Viewer(BaseVisualizer[dict[str, _Clip]]):
 
     ``fps is None`` always shows the newest frame. Setting ``fps`` plays
     queued frames at that rate, dropping the oldest when ``backlog`` is
-    full. ``legend`` is part of the shared window settings and is unused,
+    full. ``link_axes`` defaults to True and links x and y across panels.
+    ``legend`` is part of the shared window settings and is unused,
     because a panel is a single image.
     """
 
