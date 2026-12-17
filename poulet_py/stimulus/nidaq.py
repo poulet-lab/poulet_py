@@ -25,7 +25,7 @@ try:
 except ImportError as e:
     raise ImportError("""
 Missing 'stim' module. Install options:
-- Dedicated:    pip install poulet_py[nidaq]
+- Dedicated:    pip install poulet_py[ni]
 - Module:       pip install poulet_py[stim]
 - Full:         pip install poulet_py[all]
 """) from e

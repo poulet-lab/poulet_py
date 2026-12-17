@@ -6,7 +6,7 @@ try:
 except ImportError as e:
     raise ImportError("""
 Missing 'nidaq' module. Install options:
-- Dedicated:    pip install poulet_py[nidaq]
+- Dedicated:    pip install poulet_py[ni]
 - Submodule:    pip install poulet_py[daq]
 - Module:       pip install poulet_py[hardware]
 - Full:         pip install poulet_py[all]
