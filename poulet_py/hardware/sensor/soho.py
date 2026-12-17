@@ -1,47 +1,50 @@
-"""
-Soho (Ponemah) data collection interface module.
+"""DSI SoHo telemetry from Ponemah.
 
-This module provides a Python interface for collecting physiological data
-from DSI Ponemah software via TCP socket connection. It supports real-time
-data streaming, keyboard-controlled recording sessions, and CSV export.
+``Soho`` is a :class:`~poulet_py.hardware.common.BaseHardware` sensor. It
+reads the Ponemah TCP stream: a 2-byte big-endian length, then that many
+ASCII bytes split on ``;``. Type ``1`` is channel metadata. Type ``2`` is
+one sample. Capture is continuous only: finite and idle modes are rejected.
 
-Interactive prompts use prompt_toolkit and assume a real terminal (TTY)
-
-Examples
---------
->>> soho = Soho(host="192.168.1.100", port=9000)
->>> soho.set_output_file("/data", "experiment", "subject01.csv")
->>> soho.start()
->>> soho.wait_for_completion()
->>> soho.save()
+Recording helpers used by the thermal-probe and thermal-ring experiments
+(``start``, ``stop``, ``save``, the Space / E / T prompts) stay on this
+class. Launching Ponemah and the remote-connection handshake are defined
+in ``poulet_py.utils.ponemah`` and re-exported here.
 """
 
 try:
     import asyncio
+    import socket
     from collections.abc import Callable
-    from os.path import basename, exists, join
-    from re import sub
-    from socket import AF_INET, SOCK_STREAM, create_connection
-    from socket import socket as Socket
+    from dataclasses import dataclass
+    from os.path import join
+    from pathlib import Path
+    from queue import Empty, SimpleQueue
     from struct import unpack
-    from subprocess import Popen
-    from threading import Lock, Thread
-    from time import sleep, time
-    from typing import Any
+    from threading import Event, Lock, Thread, current_thread
+    from time import monotonic_ns, sleep, time
+    from typing import Any, TypedDict, cast
 
+    from numpy import array, ndarray
     from pandas import DataFrame, MultiIndex, concat
-    from prompt_toolkit.application import Application, get_app_or_none
+    from prompt_toolkit.application import Application
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.key_binding.key_processor import KeyPressEvent
     from prompt_toolkit.layout import Layout
     from prompt_toolkit.layout.containers import Window
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.shortcuts import yes_no_dialog
-    from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+    from pydantic import Field, PrivateAttr, field_validator
     from rich.console import Console
 
     from poulet_py import LOGGER
-
+    from poulet_py.hardware.common import SAMPLE_SPEC, AcquisitionType, BaseHardware
+    from poulet_py.utils.ponemah import (
+        HOST,
+        PONEMAH_EXECUTABLE,
+        PORT,
+        open_ponemah,
+        test_ponemah_connection,
+    )
 except ImportError as e:
     raise ImportError("""
 Missing 'soho' module. Install options:
@@ -52,145 +55,197 @@ Missing 'soho' module. Install options:
 
 console = Console()
 
+_META_TYPE = "1"
+_DATA_TYPE = "2"
+_PREFIX_BYTES = 2
+_MIN_META_FIELDS = 8
+_MIN_DATA_FIELDS = 4
+_FLUSH_EVERY = 100
+_READER_JOIN_S = 5.0
+_KEYBOARD_JOIN_S = 2.0
+_COLLECT_POLL_S = 0.05
+_KEYBOARD_INTERNAL = "internal"
+_READY_PROMPT = (
+    "[bold yellow]\nWARNING: Ensure that the continuous sampling is "
+    "activated. Press Space when you're ready to start recording."
+)
+_RowKey = tuple[str, str]
+_Row = dict[_RowKey, str]
 
-def _build_press_space_application() -> Application:
-    """Minimal prompt_toolkit app that exits on Space (cross-platform)."""
-    kb = KeyBindings()
 
-    @kb.add("space")
-    def _(event: KeyPressEvent) -> None:
+class SohoSample(TypedDict):
+    """One accepted Ponemah type 2 packet.
+
+    ``parameters`` holds the channel values after ``ElapsedTime``,
+    ``RealTime``, and ``Event`` are removed. ``wall_time_s`` is ``time()``
+    when the packet was parsed and is the clock used for
+    ``experiment_timestamp``.
+    """
+
+    elapsed_time: str
+    real_time: str
+    event: str
+    subject_id: str
+    channel_label: str
+    parameters: dict[str, str]
+    wall_time_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class SohoChannel:
+    """Channel metadata from one Ponemah type 1 packet."""
+
+    instrument_id: str
+    subject_id: str
+    channel_number: str
+    channel_label: str
+    channel_analysis: str
+    param_names: tuple[str, ...]
+
+
+def _build_press_space_application() -> Application[None]:
+    """Minimal prompt_toolkit app that exits on Space."""
+    bindings = KeyBindings()
+
+    @bindings.add("space")
+    def _on_space(event: KeyPressEvent) -> None:
         event.app.exit(result=None)
 
     return Application(
         layout=Layout(Window(FormattedTextControl(""))),
-        key_bindings=kb,
+        key_bindings=bindings,
         full_screen=False,
     )
 
 
 def _wait_for_space(prompt: str) -> None:
-    """
-    Wait for user to press Space before continuing.
+    """Block until Space is pressed.
 
-    Uses Space instead of Enter to avoid conflicts with Ponemah's connection
-    test. Only captures keystrokes when the terminal has focus.
+    Space is used instead of Enter so Ponemah's own connection test keeps
+    the Enter key. Keystrokes are captured only while this terminal is focused.
     """
     console.print(prompt)
     _build_press_space_application().run(handle_sigint=False)
 
 
 async def _wait_for_space_async(prompt: str) -> None:
-    """Async variant for callers already inside a prompt_toolkit event loop."""
+    """Async variant of :func:`_wait_for_space`."""
     console.print(prompt)
     await _build_press_space_application().run_async(handle_sigint=False)
 
 
 async def _ptk_yes_no_async(text: str, *, default: bool = True) -> bool:
-    """Async yes/no dialog for use from key-binding background tasks."""
+    """Yes/no dialog for key-binding background tasks."""
     result = await yes_no_dialog(title="", text=text).run_async(handle_sigint=False)
     return default if result is None else result
 
 
-HOST = "localhost"
-PORT = 6732
-PONEMAH_EXECUTABLE = r"C:\\Ponemah\\PPP3.exe"
+def _channel_from_fields(fields: list[str]) -> SohoChannel | None:
+    """Build channel metadata, or return None when the frame is short."""
+    if len(fields) < _MIN_META_FIELDS:
+        return None
+    return SohoChannel(
+        instrument_id=fields[1],
+        subject_id=fields[3],
+        channel_number=fields[4],
+        channel_label=fields[5],
+        channel_analysis=fields[6],
+        param_names=tuple(fields[7].split(",")),
+    )
 
 
-class Soho(BaseModel):
-    """
-    Interface for collecting physiological data from DSI Ponemah software.
+def _sample_from_fields(
+    fields: list[str], channel: SohoChannel, wall_time_s: float
+) -> SohoSample | None:
+    """Build one sample, or return None when the frame is short."""
+    if len(fields) < _MIN_DATA_FIELDS:
+        return None
+    paired = dict(zip(channel.param_names, fields[3].split(","), strict=False))
+    return {
+        "elapsed_time": paired.pop("ElapsedTime", ""),
+        "real_time": paired.pop("RealTime", ""),
+        "event": paired.pop("Event", ""),
+        "subject_id": channel.subject_id,
+        "channel_label": channel.channel_label,
+        "parameters": paired,
+        "wall_time_s": wall_time_s,
+    }
 
-    This class establishes a TCP socket connection to the Ponemah server and
-    collects streaming data in real-time. It provides keyboard controls for
-    managing recording sessions and supports CSV export of collected data.
+
+class Soho(BaseHardware):
+    """Ponemah TCP client for DSI SoHo telemetry.
+
+    ``open`` connects to ``host:port`` and starts capture. A reader thread
+    fills the ring buffer, and the acquisition thread drains that handoff
+    while the device stays open. ``read_sample`` returns the latest queued
+    packet. ``data`` is the full pandas table used by ``save``, merged on
+    ``(ElapsedTime, RealTime)`` the same way as the previous collector.
+    A failed ``start`` or an unexpected socket close ends the legacy
+    session (``_active`` false and ``_stop`` true) and closes the hardware.
+    An intentional pause still leaves ``_active`` true.
+
+    Positional construction stays ``Soho(host, port)``.
 
     Parameters
     ----------
-    host : str
-        IP address or hostname of the Ponemah server.
-    port : int
-        TCP port number for the Ponemah connection (1-65535).
+    host : str, optional
+        Ponemah address. Default is ``localhost``.
+    port : int, optional
+        Ponemah TCP port. Default is ``6732``.
     output_path : str, optional
-        Default output directory path for data files.
+        Unused default directory kept for the previous constructor.
     error_log_path : str, optional
-        Default directory path for error log files.
-
-    Attributes
-    ----------
-    host : str
-        IP address or hostname of the Ponemah server.
-    port : int
-        TCP port number for the Ponemah connection.
-    output_path : str or None
-        Default output directory path for data files.
-    error_log_path : str or None
-        Default directory path for error log files.
-    error_log_file : str or None
-        Full path to the error log file.
-    output_file : str or None
-        Full path to the output CSV file.
-    data : DataFrame or None
-        Collected data as a pandas DataFrame with MultiIndex columns.
-    experiment_start_time : float or None
-        Unix timestamp marking the start of the experiment.
-    on_data_callback : Callable or None
-        Optional callback function invoked when data is received.
-
-    Methods
-    -------
-    set_error_log_path(path, file_name)
-        Configure the error log file path.
-    set_output_file(path, extra_name, base_file_name)
-        Configure the output CSV file path.
-    set_experiment_start_time(start_time)
-        Set the experiment start timestamp.
-    set_on_data_callback(callback)
-        Register a callback for data reception events.
-    collect()
-        Collect data from the Ponemah server.
-    save()
-        Save collected data to CSV file.
-    start()
-        Begin data collection with keyboard controls.
-    stop()
-        Stop data collection.
-    wait_for_completion()
-        Block until collection threads complete.
-    pause_and_test_connection()
-        Pause recording and test the server connection.
-    log_error(message, log_file)
-        Log an error message.
-
-    Examples
-    --------
-    >>> soho = Soho(host="192.168.1.100", port=9000)
-    >>> soho.set_output_file("/data", "experiment", "subject01.csv")
-    >>> soho.set_error_log_path("/logs", "errors.log")
-    >>> soho.start()
-    >>> soho.wait_for_completion()
-    >>> soho.save()
-    >>> print(soho.data.head())
+        Unused default directory kept for the previous constructor.
     """
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    acquisition_type: AcquisitionType = Field(
+        default=AcquisitionType.CONTINUOUS,
+        description="Continuous only. Finite and idle modes are rejected.",
+    )
 
-    host: str = Field(HOST, min_length=1)
-    port: int = Field(PORT, ge=1, le=65535)
-    output_path: str | None = None
-    error_log_path: str | None = None
-    error_log_file: str | None = None
-    output_file: str | None = None
-    data: DataFrame | None = None
-    experiment_start_time: float | None = None
-    on_data_callback: Callable[[], None] | None = None
+    @field_validator("acquisition_type")
+    @classmethod
+    def _continuous_capture_only(cls, value: AcquisitionType) -> AcquisitionType:
+        """Reject modes the Ponemah clients do not use."""
+        if value is not AcquisitionType.CONTINUOUS:
+            raise ValueError(
+                "Soho only supports continuous capture. "
+                "Finite and idle modes are not used by the Ponemah clients."
+            )
+        return value
+    host: str = Field(default=HOST, min_length=1, description="Ponemah hostname or IP address.")
+    port: int = Field(default=PORT, ge=1, le=65535, description="Ponemah TCP port.")
+    timeout: float = Field(
+        default=1.0,
+        gt=0,
+        description="Socket connect, read, and queue poll timeout in seconds.",
+    )
+    output_path: str | None = Field(default=None, description="Default output directory.")
+    error_log_path: str | None = Field(default=None, description="Default error-log directory.")
+    error_log_file: str | None = Field(default=None, description="Error log file path.")
+    output_file: str | None = Field(default=None, description="CSV path written by save().")
+    experiment_start_time: float | None = Field(
+        default=None,
+        description="Unix time subtracted to form meta.experiment_timestamp.",
+    )
 
-    _stop: bool = PrivateAttr(False)
-    _active: bool = PrivateAttr(True)
-    _skip_keyboard_join: bool = PrivateAttr(False)
-    _collection_thread: Thread | None = PrivateAttr(None)
-    _keyboard_thread: Thread | None = PrivateAttr(None)
+    _data: DataFrame | None = PrivateAttr(default=None)
+    _on_data_callback: Callable[[], None] | None = PrivateAttr(default=None)
+    _socket: socket.socket | None = PrivateAttr(default=None)
+    _reader_thread: Thread | None = PrivateAttr(default=None)
+    _reader_stop: Event = PrivateAttr(default_factory=Event)
+    _accept_samples: Event = PrivateAttr(default_factory=Event)
+    _capture_queue: SimpleQueue[tuple[int, SohoSample]] = PrivateAttr(default_factory=SimpleQueue)
+    _channels: dict[str, SohoChannel] = PrivateAttr(default_factory=dict)
+    _rows: dict[_RowKey, _Row] = PrivateAttr(default_factory=dict)
+    _connection_baseline: DataFrame | None = PrivateAttr(default=None)
+    _packet_count: int = PrivateAttr(default=0)
     _data_lock: Lock = PrivateAttr(default_factory=Lock)
-    _packet_count: int = PrivateAttr(0)
+    _active: bool = PrivateAttr(default=True)
+    _stop: bool = PrivateAttr(default=False)
+    _closing: Event = PrivateAttr(default_factory=Event)
+    _skip_keyboard_join: bool = PrivateAttr(default=False)
+    _keyboard_thread: Thread | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -198,324 +253,196 @@ class Soho(BaseModel):
         port: int = PORT,
         output_path: str | None = None,
         error_log_path: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
-        """
-        Initialize a Soho data collector instance.
-
-        Parameters
-        ----------
-        host : str
-            IP address or hostname of the Ponemah server.
-        port : int
-            TCP port number for the Ponemah connection (1-65535).
-        output_path : str, optional
-            Default output directory path for data files.
-        error_log_path : str, optional
-            Default directory path for error log files.
-        **kwargs
-            Additional keyword arguments passed to BaseModel.
-        """
-        super().__init__(
-            host=host, port=port, output_path=output_path, error_log_path=error_log_path, **kwargs
+        """Create a SoHo client without connecting."""
+        callback = kwargs.pop("on_data_callback", None)
+        initial_data = kwargs.pop("data", None)
+        init_model = cast("Callable[..., None]", super().__init__)
+        init_model(
+            host=host,
+            port=port,
+            output_path=output_path,
+            error_log_path=error_log_path,
+            **kwargs,
         )
+        if initial_data is not None:
+            self.data = initial_data
+        if callback is not None:
+            self.on_data_callback = callback
+
+    @property
+    def data(self) -> DataFrame | None:
+        """Collected rows, or None before the first publish."""
+        return self._data
+
+    @data.setter
+    def data(self, value: DataFrame | None) -> None:
+        """Replace the collected table."""
+        if value is not None and not isinstance(value, DataFrame):
+            raise TypeError("data must be a pandas DataFrame or None")
+        self._data = value
+
+    @property
+    def on_data_callback(self) -> Callable[[], None] | None:
+        """Callback invoked after each accepted type 2 packet."""
+        return self._on_data_callback
+
+    @on_data_callback.setter
+    def on_data_callback(self, callback: Callable[[], None] | None) -> None:
+        """Replace the data callback."""
+        if callback is not None and not callable(callback):
+            raise TypeError("on_data_callback must be callable")
+        self._on_data_callback = callback
 
     def set_error_log_path(self, path: str, file_name: str) -> None:
-        """
-        Configure the file path for error logging.
-
-        Parameters
-        ----------
-        path : str
-            Directory path where the error log file will be stored.
-        file_name : str
-            Name of the error log file.
-        """
+        """Set the error log file to ``path/file_name``."""
         self.error_log_file = join(path, file_name)
 
     def set_output_file(self, path: str, extra_name: str, base_file_name: str) -> None:
-        """
-        Configure the output CSV file path.
-
-        The final filename is constructed as "{extra_name}_{base_file_name}".
-
-        Parameters
-        ----------
-        path : str
-            Directory path where the output file will be stored.
-        extra_name : str
-            Prefix to prepend to the base filename.
-        base_file_name : str
-            Base name of the output file (typically includes .csv extension).
-        """
-        name = f"{extra_name}_{base_file_name}"
-        self.output_file = join(path, name)
+        """Set the CSV path to ``path/{extra_name}_{base_file_name}``."""
+        self.output_file = join(path, f"{extra_name}_{base_file_name}")
 
     def set_experiment_start_time(self, start_time: float) -> None:
-        """
-        Set the experiment start timestamp for relative timing.
+        """Set the unix time used for ``meta.experiment_timestamp``.
 
-        When set, collected data will include an experiment_timestamp column
-        calculated as the offset from this start time.
-
-        Parameters
-        ----------
-        start_time : float
-            Unix timestamp (seconds since epoch) marking experiment start.
+        Rows already stored are left unchanged. Later packets subtract
+        ``start_time`` from the wall clock at parse time.
         """
         self.experiment_start_time = start_time
 
     def set_on_data_callback(self, callback: Callable[[], None]) -> None:
-        """
-        Register a callback function for data reception events.
-
-        The callback is invoked each time a data packet is received from
-        the Ponemah server. Exceptions in the callback are logged but do
-        not interrupt data collection.
-
-        Parameters
-        ----------
-        callback : Callable[[], None]
-            A function with no arguments to be called on data reception.
-        """
+        """Register a no-argument callback for each accepted sample."""
         self.on_data_callback = callback
 
-    def _update_data_from_rows(
-        self,
-        rows: dict[tuple[str, str], dict[tuple[str, str], str]],
-        metadata: dict[str, dict[str, Any]],
-        previous_data: DataFrame | None,
-    ) -> None:
-        """Update self.data from current rows for incremental save support."""
-        ordered_rows = list(rows.values())
-        df = DataFrame(ordered_rows)
-        if not df.empty and len(df.columns) > 0:
-            df.columns = MultiIndex.from_tuples(df.columns)
-        if previous_data is not None and not previous_data.empty:
-            if not df.empty:
-                combined = concat([previous_data, df], ignore_index=True)
-            else:
-                combined = previous_data
-        else:
-            combined = df
-        with self._data_lock:
-            self.data = combined
-
     def collect(self) -> DataFrame:
-        """
-        Collect data from the Ponemah server via TCP socket.
+        """Block until ``stop`` or the reader exits, then return ``data``.
 
-        Establishes a connection to the configured host and port, then
-        continuously reads and parses data packets until stopped. Data is
-        accumulated and merged with any previously collected data.
+        Opens the device when it is closed. Connection failures are logged.
+        The socket is closed before this method returns.
 
         Returns
         -------
         DataFrame
-            Collected data with MultiIndex columns organized by channel
-            and parameter name. Includes metadata columns for timing and
-            subject identification.
-
-        Raises
-        ------
-        ConnectionError
-            If the socket connection fails or is unexpectedly closed.
-        OSError
-            If a network-related error occurs during data collection.
+            The table published for this session. Empty when nothing arrived.
         """
-        metadata: dict[str, dict[str, Any]] = {}
-        rows: dict[tuple[str, str], dict[tuple[str, str], str]] = {}
-        previous_data = self.data
-        self._packet_count = 0
-
         try:
-            with Socket(AF_INET, SOCK_STREAM) as sock:
-                sock.connect((self.host, self.port))
-                sock.settimeout(1.0)
-                while not self._stop:
-                    try:
-                        raw_len = self._read_exact(sock, 2)
-                        length = unpack(">H", raw_len)[0]
-                        payload = self._read_exact(sock, length)
-                        text = payload.decode("ascii", errors="ignore").strip()
-                        fields = text.split(";")
-                        msg_type = fields[0]
-
-                        if msg_type == "1":
-                            inst_id = fields[1]
-                            metadata[inst_id] = {
-                                "subject_id": fields[3],
-                                "channel_number": fields[4],
-                                "channel_label": fields[5],
-                                "channel_analysis": fields[6],
-                                "param_names": fields[7].split(","),
-                            }
-                        elif msg_type == "2":
-                            ref_id = fields[2]
-                            values = fields[3].split(",")
-                            meta = metadata.get(ref_id)
-                            if meta:
-                                param_names = meta["param_names"]
-                                data = dict(zip(param_names, values, strict=False))
-
-                                elapsed = data.pop("ElapsedTime", "")
-                                real = data.pop("RealTime", "")
-                                event = data.pop("Event", "")
-                                key = (elapsed, real)
-
-                                row = rows.setdefault(
-                                    key,
-                                    {
-                                        ("meta", "ElapsedTime"): elapsed,
-                                        ("meta", "RealTime"): real,
-                                        ("meta", "Event"): event,
-                                    },
-                                )
-                                if self.experiment_start_time is not None:
-                                    timestamp = time() - self.experiment_start_time
-                                    row[("meta", "experiment_timestamp")] = f"{timestamp:.6f}"
-                                row[("meta", "subject_id")] = meta["subject_id"]
-                                channel = meta["channel_label"]
-                                for name, value in data.items():
-                                    row[(channel, name)] = value
-
-                                if self.on_data_callback is not None:
-                                    try:
-                                        self.on_data_callback()
-                                    except Exception as e:
-                                        Soho.log_error(
-                                            f"Error in data callback: {e}", self.error_log_file
-                                        )
-                                self._packet_count += 1
-                                if self._packet_count % 100 == 0:
-                                    self._update_data_from_rows(rows, metadata, previous_data)
-                    except TimeoutError:
-                        continue
-                    except (ConnectionError, OSError) as err:
-                        Soho.log_error(str(err), self.error_log_file)
-                        break
-        except (ConnectionError, OSError) as err:
-            Soho.log_error(str(err), self.error_log_file)
-
-        ordered_rows = list(rows.values())
-        df = DataFrame(ordered_rows)
-        if not df.empty and len(df.columns) > 0:
-            df.columns = MultiIndex.from_tuples(df.columns)
-
-        if previous_data is not None and not previous_data.empty:
-            if not df.empty:
-                result = concat([previous_data, df], ignore_index=True)
-            else:
-                result = previous_data
+            if not self.is_open:
+                self.open()
+            elif not self.is_capturing:
+                self.start_capture()
+        except RuntimeError as err:
+            self.log_error(str(err), self.error_log_file)
         else:
-            result = df
-
-        with self._data_lock:
-            self.data = result
-        return self.data
+            while not self._stop and self.is_open and self._reader_is_alive():
+                sleep(_COLLECT_POLL_S)
+        if self.is_open:
+            self.close()
+        published = self.data
+        if published is None:
+            return DataFrame()
+        return published
 
     def save(self) -> None:
-        """
-        Save collected data to the configured CSV file.
+        """Write ``data`` to ``output_file``.
 
-        Writes the accumulated DataFrame to the output file path configured
-        via set_output_file(). If no output file or data is available,
-        an error is logged and the method returns without action.
-
-        Raises
-        ------
-        OSError
-            If the file cannot be written due to permissions or disk errors.
+        Missing path or missing data is logged and ignored. ``OSError`` from
+        the write is logged and ignored.
         """
         if self.output_file is None:
-            Soho.log_error("Output file not set.", self.error_log_file)
+            self.log_error("Output file not set.", self.error_log_file)
             return
         with self._data_lock:
-            data = self.data
-        if data is None:
-            Soho.log_error("No data to save.", self.error_log_file)
+            published = self._data
+        if published is None:
+            self.log_error("No data to save.", self.error_log_file)
             return
         try:
-            data.to_csv(self.output_file, index=False)
+            published.to_csv(self.output_file, index=False)
         except OSError as err:
-            Soho.log_error(str(err), self.error_log_file)
+            self.log_error(str(err), self.error_log_file)
 
-    def start(
-        self,
-        *,
-        keyboard_handler: str = "internal",
-    ) -> None:
-        """
-        Start data collection with interactive keyboard controls.
-
-        Launches background threads for data collection and optionally
-        keyboard monitoring. Prompts the user to confirm readiness before
-        starting. During recording, press 'e' to end or 't' to test the
-        connection.
+    def start(self, keyboard_handler: str = _KEYBOARD_INTERNAL) -> None:
+        """Arm recording after Space, then open the Ponemah stream.
 
         Parameters
         ----------
         keyboard_handler : str, optional
-            "internal" (default): Soho runs its own keyboard thread for E/T.
-            "external": Caller handles E/T; no keyboard thread started.
+            ``internal`` runs the E / T keyboard thread. Any other value,
+            including ``external``, leaves those keys to the caller.
+
+        Raises
+        ------
+        RuntimeError
+            When a reader thread is already alive.
+
+        A refused connection logs the error, keeps rows already accepted,
+        and ends the legacy session.
         """
+        if self._reader_is_alive():
+            raise RuntimeError(f"{type(self).__name__} is already recording")
+
         self._active = True
         self._stop = False
-
-        _wait_for_space(
-            "[bold yellow]\nWARNING: Ensure that the continuous sampling is "
-            "activated. Press Space when you're ready to start recording."
-        )
-
+        _wait_for_space(_READY_PROMPT)
         console.rule("[bold cyan]🟢 RECORDING WITH PONEMAH[/bold cyan]", style="bold cyan")
         console.print("Press 'e' to end recording, 't' to test connection.")
 
-        self._collection_thread = Thread(target=self.collect)
-        self._collection_thread.start()
+        try:
+            if self.is_open:
+                self.close()
+            self.open()
+        except RuntimeError as err:
+            self.log_error(str(err), self.error_log_file)
+            self._end_legacy_session()
+            return
 
-        if keyboard_handler == "internal":
-            self._keyboard_thread = Thread(target=self._keyboard_listener_loop)
+        if keyboard_handler == _KEYBOARD_INTERNAL:
+            self._keyboard_thread = Thread(
+                target=self._keyboard_listener_loop,
+                name="Soho Keyboard Thread",
+                daemon=True,
+            )
             self._keyboard_thread.start()
-
         console.print("[bold green]Soho recording started.[/bold green]")
 
     def stop(self) -> None:
-        """
-        Signal the data collector to stop recording.
-
-        Sets internal flags to terminate the collection loop and stops
-        the keyboard listener. The collection thread will complete its
-        current operation before fully stopping.
-        """
+        """End the session, close the socket, and stop the keyboard thread."""
+        self._closing.set()
         self._stop = True
         self._active = False
         self._stop_keyboard_listener()
-        if self._keyboard_thread is not None and not self._skip_keyboard_join:
-            self._keyboard_thread.join(timeout=2.0)
+        if self.is_open:
+            self.close()
+        thread = self._keyboard_thread
+        if thread is not None and not self._skip_keyboard_join and thread is not current_thread():
+            thread.join(timeout=_KEYBOARD_JOIN_S)
             self._keyboard_thread = None
 
     def wait_for_completion(self) -> None:
-        """
-        Block until all collection threads have completed.
-
-        Stops the keyboard listener and waits for the data collection
-        thread to finish. Call this method after start() to ensure all
-        data has been collected before saving or processing.
-        """
+        """Mark the session inactive and block until the reader has stopped."""
         self._stop_keyboard_listener()
-        if self._keyboard_thread is not None:
-            self._keyboard_thread.join(timeout=2.0)
+        thread = self._keyboard_thread
+        if thread is not None and thread is not current_thread():
+            thread.join(timeout=_KEYBOARD_JOIN_S)
             self._keyboard_thread = None
-        if self._collection_thread:
-            self._collection_thread.join()
+        if self.is_open:
+            self.close()
+        reader = self._reader_thread
+        if reader is not None and reader is not current_thread() and reader.is_alive():
+            reader.join(timeout=_READER_JOIN_S)
 
     def pause_and_test_connection(self) -> None:
-        """
-        Pause recording to test the Ponemah server connection.
+        """Disconnect, run the Ponemah handshake, and optionally record again.
 
-        Temporarily stops data collection, guides the user through testing
-        the remote connection in Ponemah, and offers the option to resume
-        recording afterward. Previously collected data is preserved.
+        ``_stop`` is true while the socket is down so callers can freeze a
+        pre-run timer. ``_active`` stays true unless the operator declines
+        to resume or the new connection fails.
+
+        Raises
+        ------
+        RuntimeError
+            When called from a running asyncio event loop.
         """
         try:
             asyncio.get_running_loop()
@@ -526,241 +453,366 @@ class Soho(BaseModel):
                 "pause_and_test_connection() cannot be called from a running event loop"
             )
 
-    async def _pause_and_test_connection_async(self) -> None:
-        """Async implementation (keyboard handler and internal use)."""
-        console.print("[bold yellow]Pausing recording...[/bold yellow]")
-        self._stop = True
+    def _end_legacy_session(self) -> None:
+        """Stop the legacy session without touching an intentional pause.
 
-        if self._collection_thread:
-            await asyncio.to_thread(self._collection_thread.join)
+        Callers treat ``_active`` as "still recording" and ``_stop`` as
+        "timer frozen". Both are set here so a dead stream is not a pause.
+        """
+        self._stop = True
+        self._active = False
+
+    def _open(self) -> None:
+        """Connect and start the reader. Samples are accepted immediately."""
+        if self.acquisition_type is not AcquisitionType.CONTINUOUS:
+            raise ValueError(
+                "Soho only supports continuous capture. "
+                "Finite and idle modes are not used by the Ponemah clients."
+            )
+        self._connection_baseline = self._data
+        self._rows = {}
+        self._packet_count = 0
+        self._channels = {}
+        self._capture_queue = SimpleQueue()
+        self._closing.clear()
+        self._reader_stop.clear()
+        self._accept_samples.set()
+        try:
+            self._connect()
+        except OSError as err:
+            self.log_error(str(err), self.error_log_file)
+            raise
+        self._start_reader()
+
+    def _close(self) -> None:
+        """Stop the reader, publish rows, and close the socket."""
+        self._closing.set()
+        self._accept_samples.clear()
+        self._stop_reader()
+        self._publish_rows()
+        self._close_socket()
+
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
+        """One object field. Each entry is a :class:`SohoSample` dict."""
+        return [("data", "O")]
+
+    def _start_capture(self) -> None:
+        """Accept type 2 packets into the handoff queue."""
+        self._accept_samples.set()
+
+    def _stop_capture(self) -> None:
+        """Stop accepting type 2 packets and publish the rows held so far."""
+        self._accept_samples.clear()
+        self._publish_rows()
+
+    def _acquire_samples(self) -> tuple[ndarray[Any, Any], ndarray[Any, Any]] | None:
+        """Return one queued sample, or None on timeout."""
+        try:
+            timestamp, sample = self._capture_queue.get(timeout=self.timeout)
+        except Empty:
+            return None
+        return array([timestamp], dtype="uint64"), array([sample], dtype=object)
+
+    def _connect(self) -> None:
+        """Open the TCP socket with ``timeout`` covering the connect."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect((self.host, self.port))
+        except OSError:
+            sock.close()
+            raise
+        self._socket = sock
+
+    def _start_reader(self) -> None:
+        """Start the daemon thread that drains the socket."""
+        thread = Thread(target=self._reader_loop, name="Soho Reader Thread", daemon=True)
+        self._reader_thread = thread
+        thread.start()
+
+    def _stop_reader(self) -> None:
+        """Unblock the reader and join it."""
+        self._reader_stop.set()
+        sock = self._socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        thread = self._reader_thread
+        if thread is not None and thread.is_alive() and thread is not current_thread():
+            thread.join(timeout=_READER_JOIN_S)
+            if thread.is_alive():
+                LOGGER.warning(f"{type(self).__name__} Reader thread did not stop gracefully")
+
+    def _close_socket(self) -> None:
+        """Close the TCP socket if it is still open."""
+        sock = self._socket
+        self._socket = None
+        if sock is None:
+            return
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _reader_is_alive(self) -> bool:
+        """Return whether the reader thread is running."""
+        thread = self._reader_thread
+        return thread is not None and thread.is_alive()
+
+    def _reader_loop(self) -> None:
+        """Read length-prefixed frames until the socket closes or stop is set."""
+        lost = False
+        try:
+            while not self._reader_stop.is_set():
+                try:
+                    raw_length = self._read_exact(_PREFIX_BYTES)
+                    length = unpack(">H", raw_length)[0]
+                    payload = self._read_exact(length)
+                except (ConnectionError, OSError) as err:
+                    if self._closing.is_set() or self._reader_stop.is_set():
+                        break
+                    self.log_error(str(err), self.error_log_file)
+                    lost = True
+                    break
+                try:
+                    self._handle_payload(payload, monotonic_ns(), time())
+                except Exception as err:
+                    self.log_error(str(err), self.error_log_file)
+                    if not self._closing.is_set() and not self._reader_stop.is_set():
+                        lost = True
+                    break
+        finally:
+            self._publish_rows()
+            if lost and not self._closing.is_set() and not self._reader_stop.is_set():
+                self._end_legacy_session()
+                if self.is_open:
+                    self.close()
+
+    def _read_exact(self, n: int) -> bytes:
+        """Read ``n`` bytes, retrying timeouts without dropping a partial frame.
+
+        Raises
+        ------
+        ConnectionError
+            When the socket closes or the reader is asked to stop.
+        """
+        sock = self._socket
+        if sock is None:
+            raise ConnectionError("Soho socket is closed")
+        buf = bytearray()
+        while len(buf) < n:
+            if self._reader_stop.is_set():
+                raise ConnectionError("Soho reader stopping")
+            try:
+                chunk = sock.recv(n - len(buf))
+            except TimeoutError:
+                continue
+            if not chunk:
+                raise ConnectionError("Socket closed while reading")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _handle_payload(self, payload: bytes, timestamp_ns: int, wall_time_s: float) -> None:
+        """Store type 1 metadata and, while capturing, one type 2 sample."""
+        fields = payload.decode("ascii", errors="ignore").strip().split(";")
+        if not fields:
+            return
+        kind = fields[0]
+        if kind == _META_TYPE:
+            self._store_channel(fields)
+            return
+        if kind == _DATA_TYPE and self._accept_samples.is_set():
+            self._store_data_frame(fields, timestamp_ns, wall_time_s)
+
+    def _store_channel(self, fields: list[str]) -> None:
+        """Remember type 1 metadata, or log a frame that is too short."""
+        channel = _channel_from_fields(fields)
+        if channel is None:
+            self.log_error(
+                f"Ignored short Ponemah type 1 frame ({len(fields)} fields)",
+                self.error_log_file,
+            )
+            return
+        self._channels[channel.instrument_id] = channel
+
+    def _store_data_frame(self, fields: list[str], timestamp_ns: int, wall_time_s: float) -> None:
+        """Merge one known type 2 sample into the table and the ring buffer."""
+        if len(fields) < _MIN_DATA_FIELDS:
+            self.log_error(
+                f"Ignored short Ponemah type 2 frame ({len(fields)} fields)",
+                self.error_log_file,
+            )
+            return
+        channel = self._channels.get(fields[2])
+        if channel is None:
+            return
+        sample = _sample_from_fields(fields, channel, wall_time_s)
+        if sample is None:
+            return
+        self._store_row(sample)
+        self._capture_queue.put_nowait((timestamp_ns, sample))
+        self._emit_callback()
+        self._packet_count += 1
+        if self._packet_count % _FLUSH_EVERY == 0:
+            self._publish_rows()
+
+    def _store_row(self, sample: SohoSample) -> None:
+        """Merge ``sample`` into the wide row keyed by elapsed and real time."""
+        key = (sample["elapsed_time"], sample["real_time"])
+        row = self._rows.setdefault(
+            key,
+            {
+                ("meta", "ElapsedTime"): sample["elapsed_time"],
+                ("meta", "RealTime"): sample["real_time"],
+                ("meta", "Event"): sample["event"],
+            },
+        )
+        if self.experiment_start_time is not None:
+            delta = sample["wall_time_s"] - self.experiment_start_time
+            row[("meta", "experiment_timestamp")] = f"{delta:.6f}"
+        row[("meta", "subject_id")] = sample["subject_id"]
+        channel = sample["channel_label"]
+        for name, value in sample["parameters"].items():
+            row[(channel, name)] = value
+
+    def _publish_rows(self) -> None:
+        """Replace ``data`` with the baseline table plus this connection's rows."""
+        frame = DataFrame(list(self._rows.values()))
+        if not frame.empty and len(frame.columns) > 0:
+            labels = [cast("tuple[str, str]", column) for column in frame.columns]
+            frame.columns = MultiIndex.from_tuples(labels)
+        baseline = self._connection_baseline
+        if baseline is not None and not baseline.empty:
+            if not frame.empty:
+                combined: DataFrame = concat([baseline, frame], ignore_index=True)
+            else:
+                combined = baseline
+        else:
+            combined = frame
+        with self._data_lock:
+            self._data = combined
+
+    def _emit_callback(self) -> None:
+        """Run the data callback and log any exception it raises."""
+        callback = self._on_data_callback
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as err:
+            self.log_error(f"Error in data callback: {err}", self.error_log_file)
+
+    async def _pause_and_test_connection_async(self) -> None:
+        """Disconnect, handshake, and optionally open the stream again."""
+        console.print("[bold yellow]Pausing recording...[/bold yellow]")
+        self._closing.set()
+        self._stop = True
+        if self.is_open:
+            self.close()
 
         console.print("[bold cyan]🔌 CONNECTION TEST[/bold cyan]")
         await _wait_for_space_async(
             "Go to Ponemah 'Experiment Setup' and click 'Test' remote "
             "connection. Press Space when ready to test."
         )
-
         await asyncio.to_thread(test_ponemah_connection, self.host, self.port)
-
         await _wait_for_space_async(
             "Close the remote connection test window by pressing 'OK'. Press Space when done."
         )
-
         confirm_resume = await _ptk_yes_no_async("Resume recording? (y/n)", default=True)
-
-        if confirm_resume:
-            await _wait_for_space_async(
-                "[bold yellow]\nWARNING: Ensure that the continuous sampling is "
-                "activated. Press Space when you're ready to start recording."
-            )
-            self._stop = False
-            self._collection_thread = Thread(target=self.collect)
-            self._collection_thread.start()
-            console.print("[bold green]Recording resumed.[/bold green]")
-        else:
+        if not confirm_resume:
             console.print("[bold red]Recording not resumed.[/bold red]")
             self._active = False
+            return
+
+        await _wait_for_space_async(_READY_PROMPT)
+        self._stop = False
+        try:
+            self.open()
+        except RuntimeError as err:
+            self.log_error(str(err), self.error_log_file)
+            console.print("[bold red]Recording not resumed.[/bold red]")
+            self._end_legacy_session()
+            return
+        console.print("[bold green]Recording resumed.[/bold green]")
 
     def _stop_keyboard_listener(self) -> None:
-        """Stop the keyboard listener thread (no-op if external handler)."""
+        """Ask the keyboard app to exit by clearing the session flags."""
         self._stop = True
         self._active = False
 
     def _keyboard_listener_loop(self) -> None:
-        """prompt_toolkit keyboard loop for E/T while recording."""
-        kb = KeyBindings()
+        """Prompt-toolkit loop for E and T while a session is active."""
+        bindings = KeyBindings()
 
-        @kb.add("e")
-        def _(event: KeyPressEvent) -> None:
+        @bindings.add("e")
+        def _on_end(event: KeyPressEvent) -> None:
             event.app.create_background_task(self._handle_key_async("e"))
 
-        @kb.add("t")
-        def _(event: KeyPressEvent) -> None:
+        @bindings.add("t")
+        def _on_test(event: KeyPressEvent) -> None:
             event.app.create_background_task(self._handle_key_async("t"))
 
-        exit_requested: list[bool] = [False]  # list to allow assignment in closure
+        exit_requested = False
 
-        def stop_if_inactive(app: Application) -> None:
-            if not self._active and not exit_requested[0]:
-                exit_requested[0] = True
+        def _stop_if_inactive(app: Application[None]) -> None:
+            nonlocal exit_requested
+            if not self._active and not exit_requested:
+                exit_requested = True
                 app.exit(result=None)
 
-        app = Application(
+        app: Application[None] = Application(
             layout=Layout(Window(FormattedTextControl(""))),
-            key_bindings=kb,
+            key_bindings=bindings,
             full_screen=False,
             refresh_interval=0.1,
-            before_render=stop_if_inactive,
+            before_render=_stop_if_inactive,
         )
         app.run(in_thread=True, handle_sigint=False)
 
-    async def _handle_key_async(self, c: str) -> None:
-        """Handle E or T via prompt_toolkit dialogs (same thread as listener app)."""
-        if c == "e":
-            if await _ptk_yes_no_async(
+    async def _handle_key_async(self, key: str) -> None:
+        """Confirm E or T and run the matching session action."""
+        if key == "e":
+            confirmed = await _ptk_yes_no_async(
                 "Are you sure you want to stop recording? (y/n)", default=True
-            ):
-                console.print("[bold green]Stopping recording...[/bold green]")
-                self._skip_keyboard_join = True
-                try:
-                    self.stop()
-                finally:
-                    self._skip_keyboard_join = False
+            )
+            if not confirmed:
+                return
+            console.print("[bold green]Stopping recording...[/bold green]")
+            self._skip_keyboard_join = True
+            try:
+                self.stop()
+            finally:
+                self._skip_keyboard_join = False
+            return
 
-        elif c == "t":
-            if await _ptk_yes_no_async("Pause recording to test connection? (y/n)", default=True):
-                await self._pause_and_test_connection_async()
-
-    @staticmethod
-    def _read_exact(sock: Socket, n: int) -> bytes:
-        """
-        Read exactly n bytes from a socket.
-
-        Parameters
-        ----------
-        sock : Socket
-            Connected socket to read from.
-        n : int
-            Exact number of bytes to read.
-
-        Returns
-        -------
-        bytes
-            The requested bytes read from the socket.
-
-        Raises
-        ------
-        ConnectionError
-            If the socket is closed before all bytes are read.
-        """
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                raise ConnectionError("Socket closed while reading")
-            buf.extend(chunk)
-        return bytes(buf)
+        if key != "t":
+            return
+        confirmed = await _ptk_yes_no_async(
+            "Pause recording to test connection? (y/n)", default=True
+        )
+        if confirmed:
+            await self._pause_and_test_connection_async()
 
     @staticmethod
     def log_error(message: str, log_file: str | None = None) -> None:
-        """
-        Log an error message to the application logger and optionally to a file.
-
-        Parameters
-        ----------
-        message : str
-            The error message to log.
-        log_file : str, optional
-            Path to a file where the message should also be appended.
-            If None, the message is only logged to LOGGER.
-        """
+        """Log ``message`` and append it to ``log_file`` when that path is set."""
         LOGGER.error(message)
-        if log_file is not None:
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(f"{message}\n")
+        if log_file is None:
+            return
+        with Path(log_file).open("a", encoding="utf-8") as handle:
+            handle.write(f"{message}\n")
 
 
-def test_ponemah_connection(host: str, port: int) -> bool:
-    """
-    Test the TCP connection to a Ponemah server.
-
-    Attempts to connect to the specified host and port, waiting for a valid
-    response from the Ponemah remote connection test. Retries indefinitely
-    until a successful connection is established.
-
-    Parameters
-    ----------
-    host : str
-        IP address or hostname of the Ponemah server.
-    port : int
-        TCP port number for the Ponemah connection.
-
-    Returns
-    -------
-    bool
-        True when a successful connection response is received.
-    """
-    console.print("Testing remote connection with PONEMAH")
-    while True:
-        try:
-            with create_connection((host, port), timeout=1) as sock:
-                sock.settimeout(1)
-                raw = sock.recv(1024).decode("ascii", errors="ignore")
-                clean = sub(r"[^ -~]", "", raw).strip()
-                if ";;0" in clean or "0;;" in clean:
-                    console.print("[bold green]Response successful[/bold green]")
-                    return True
-                console.print(f"[red]Unexpected response:[/red] {clean!r}")
-        except OSError:
-            console.print(
-                "[red]Connection refused, start test in setup remote connection test[/red]"
-            )
-        sleep(1)
-
-
-def open_ponemah(
-    executable: str = PONEMAH_EXECUTABLE,
-    wait_seconds: float = 4.0,
-    run_as_admin: bool = True,
-) -> bool:
-    """
-    Launch Ponemah executable if available.
-
-    Ponemah is the DSI telemetry software that Soho connects to for data
-    collection. This helper launches it, typically with elevated privileges.
-
-    Parameters
-    ----------
-    executable : str, optional
-        Full path to the Ponemah executable.
-    wait_seconds : float, optional
-        Time to wait after launching, allowing the UI to open.
-    run_as_admin : bool, optional
-        If True, launch with RunAs (admin). Default True.
-
-    Returns
-    -------
-    bool
-        True if Ponemah is already running or launch succeeds, otherwise False.
-    """
-    try:
-        import psutil
-    except ImportError:
-        psutil = None
-
-    name = basename(executable)
-    if psutil is not None:
-        for proc in psutil.process_iter(["name"]):
-            if proc.info["name"] == name:
-                console.print("[bold green]Ponemah already running.[/bold green]")
-                return True
-
-    if not exists(executable):
-        msg = f"Ponemah executable not found: {executable}"
-        LOGGER.error(msg)
-        console.print(f"[red]{msg}[/red]")
-        return False
-
-    try:
-        if run_as_admin:
-            import subprocess
-
-            subprocess.run(
-                [
-                    "powershell",
-                    "-Command",
-                    f'Start-Process "{executable}" -Verb RunAs',
-                ],
-                check=True,
-            )
-        else:
-            Popen(executable)
-        LOGGER.info("Ponemah launched successfully")
-        console.print("[bold green]Ponemah launched.[/bold green]")
-        sleep(wait_seconds)
-        return True
-    except OSError as err:
-        msg = f"Failed to open Ponemah: {err}"
-        LOGGER.error(msg)
-        console.print(f"[red]{msg}[/red]")
-        return False
+__all__ = [
+    "HOST",
+    "PONEMAH_EXECUTABLE",
+    "PORT",
+    "Soho",
+    "SohoChannel",
+    "SohoSample",
+    "open_ponemah",
+    "test_ponemah_connection",
+]
