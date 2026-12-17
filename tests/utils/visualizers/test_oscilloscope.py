@@ -1,16 +1,18 @@
 """Oscilloscope packets, bins, and the queue, without a live window."""
 
 from multiprocessing import get_context
+from multiprocessing.queues import Queue as MpQueue
 from os import environ
 from platform import system
 from queue import Empty
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
 from dearpygui import dearpygui as dpg
 
+from poulet_py.utils.visualizers.common import _THEMES
 from poulet_py.utils.visualizers.oscilloscope import Oscilloscope, SeriesPanel, Trace, _normalize
 
 
@@ -53,23 +55,54 @@ def _queued_packet(queue: Any) -> Any:
         return packet
 
 
-def test_add_data_before_open_raises() -> None:
-    with pytest.raises(RuntimeError, match="opened"):
-        _scope().add_data({})
+def test_add_data_before_open_returns_false() -> None:
+    scope = _scope()
+    assert scope.add_data({}) is False
+    with pytest.raises(ValueError, match="1 \\+ m"):
+        scope.add_data({"a": np.array([1.0, 2.0])})
+    with pytest.raises(ValueError, match="unsupported dtype"):
+        scope.add_data({"a": np.zeros((2, 2), dtype=object)})
 
 
 def test_queue_drops_the_oldest_packet() -> None:
     scope = _scope(queue_size=1)
-    scope._started = True
+    scope._is_open = True
     scope._queue = get_context("spawn").Queue(maxsize=1)
     scope._stop = get_context("spawn").Event()
     assert scope.add_data({"a": np.array([[0.0, 1.0]])}) is True
     assert scope.add_data({"a": np.array([[1.0, 2.0]])}) is True
-    assert scope._dropped == 1
+    assert scope.add_data({"a": np.array([[2.0, 3.0]])}) is True
+    assert scope.is_open is True
+    assert scope._dropped >= 1
     queue = scope._queue
     assert queue is not None
     kept = _queued_packet(queue)["a"]
-    assert kept[0, 0] == 1.0
+    assert kept["ts"][0] == 2.0
+    assert kept["1"][0] == 3.0
+
+
+class _ThenEmpty:
+    """One queued item, then ``queue.Empty`` on every later read."""
+
+    def __init__(self, item: tuple[int, dict[str, np.ndarray]]) -> None:
+        self._item: tuple[int, dict[str, np.ndarray]] | None = item
+
+    def get_nowait(self) -> tuple[int, dict[str, np.ndarray]]:
+        item = self._item
+        if item is None:
+            raise Empty
+        self._item = None
+        return item
+
+
+def test_drain_treats_empty_as_no_more_data() -> None:
+    scope = _scope()
+    packet = {"a": np.array([[0.0, 1.0], [1.0, 2.0]])}
+    scope._queue = cast("MpQueue[tuple[int, dict[str, np.ndarray]]]", _ThenEmpty((0, packet)))
+    drained = scope._drain_queue()
+    assert set(drained) == {"a"}
+    assert drained["a"]["ts"].tolist() == [0.0, 1.0]
+    assert scope._drain_queue() == {}
 
 
 def test_normalize_structured_and_plain() -> None:
@@ -169,6 +202,7 @@ def test_duration_and_x_label_reach_the_panel() -> None:
         size=(320, 240),
         theme="dark",
     )
+    _THEMES.clear()
     dpg.create_context()
     try:
         scope._build_ui()
@@ -177,5 +211,53 @@ def test_duration_and_x_label_reach_the_panel() -> None:
         assert isinstance(panel, SeriesPanel)
         assert panel.duration == 12.5
         assert panel.x_label == "Latency (s)"
+        assert dpg.get_item_configuration(panel._x_axis)["no_tick_labels"] is False
+        assert dpg.get_item_configuration(panel._y_axis)["no_tick_labels"] is False
+        linked = dpg.get_item_configuration(scope._subplots)
+        assert linked["link_all_x"] is False
+        assert linked["link_all_y"] is False
+        normalized = _normalize("eeg", np.array([[0.0, 1.0], [1.25, 4.0]]))
+        assert normalized is not None
+        panel.feed(normalized, labels=["1"])
+        panel.tick(0.0)
+        title = str(dpg.get_value(panel._title))
+        assert "1 tr" in title
+        assert "1.25" in title
     finally:
         dpg.destroy_context()
+        _THEMES.clear()
+
+
+@needs_display
+def test_show_axes_hides_both_and_link_axes_links_both() -> None:
+    scope = Oscilloscope(
+        size=(320, 240),
+        theme="dark",
+        show_axes=False,
+        show_stats=False,
+        link_axes=True,
+    )
+    _THEMES.clear()
+    dpg.create_context()
+    try:
+        scope._build_ui()
+        assert scope._add_panel("top") is True
+        assert scope._add_panel("bottom") is True
+        top = scope._panels["top"]
+        bottom = scope._panels["bottom"]
+        assert isinstance(top, SeriesPanel)
+        assert isinstance(bottom, SeriesPanel)
+        for panel in (top, bottom):
+            x_axis = dpg.get_item_configuration(panel._x_axis)
+            y_axis = dpg.get_item_configuration(panel._y_axis)
+            assert x_axis["no_tick_labels"] is True
+            assert x_axis["no_tick_marks"] is True
+            assert y_axis["no_tick_labels"] is True
+            assert y_axis["no_tick_marks"] is True
+        assert dpg.get_value(bottom._title) == "bottom"
+        linked = dpg.get_item_configuration(scope._subplots)
+        assert linked["link_all_x"] is True
+        assert linked["link_all_y"] is True
+    finally:
+        dpg.destroy_context()
+        _THEMES.clear()
