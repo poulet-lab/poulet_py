@@ -1,4 +1,5 @@
 from .arduino import Arduino
+from .drv2605 import DRV2605
 from .julabo import JulaboChiller
 from .national_instruments import (
     NIAnalogInputChannel,
@@ -14,6 +15,7 @@ from .national_instruments import (
 from .qst import TCS, TCSCommand
 
 __all__ = [
+    "DRV2605",
     "TCS",
     "Arduino",
     "JulaboChiller",
