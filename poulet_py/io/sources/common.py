@@ -87,7 +87,7 @@ class BaseSource(BaseClass):
     def _on_trial(self, trial: Trial) -> None:
         return
 
-    def _on_stimulus(self, stimulus: BaseStimulus) -> None:
+    def _on_stimuli(self, stimuli: Sequence[BaseStimulus]) -> None:
         return
 
     def _continuous_acquisition(self) -> None:
@@ -371,9 +371,8 @@ class BaseSource(BaseClass):
 
                 if stimuli:
                     self._on_trial(self._trial)
-
+                    self._on_stimuli(stimuli)
                     for st in stimuli:
-                        self._on_stimulus(st)
                         st.wait_finished()
 
                 self._done_trial_event.set()
