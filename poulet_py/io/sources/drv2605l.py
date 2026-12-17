@@ -31,6 +31,16 @@ _EDGE_POLL_S = 0.001
 __all__ = ["DRV2605CalibrationResult", "DRV2605Source"]
 
 
+def _require_finite(device: DRV2605) -> None:
+    """Reject acquisition modes this flat edge buffer cannot publish."""
+    if device.acquisition_type is AcquisitionType.FINITE:
+        return
+    mode = device.acquisition_type.value
+    raise ValueError(
+        f"DRV2605Source only records finite stimulus edges, not acquisition_type {mode!r}."
+    )
+
+
 class DRV2605Source(HardwareSource):
     """Session source that owns one :class:`DRV2605` driver.
 
@@ -44,6 +54,9 @@ class DRV2605Source(HardwareSource):
     queues: timestamp, round-trip, mode, waveform, repeats, voltages, drive
     code, overdrive clamp, motor, loop, and resonance. Empty reads between
     those edges are waits, not dropped samples.
+
+    Only finite acquisition is supported. The driver sample is a timestamp
+    plus one nested record, and this buffer stores one flat edge per row.
     """
 
     def __init__(self, i2c: Any | None = None, **data: Any) -> None:
@@ -57,6 +70,11 @@ class DRV2605Source(HardwareSource):
         **data
             Source settings (``name``, ``buffer_size``) and driver settings
             (``address``, retry counts, calibration).
+
+        Raises
+        ------
+        ValueError
+            If ``acquisition_type`` is not finite.
         """
         if "i2c" in data:
             i2c = data.pop("i2c")
@@ -64,6 +82,7 @@ class DRV2605Source(HardwareSource):
         if "name" in source_data:
             data["name"] = source_data["name"]
         device = DRV2605(i2c=i2c, **data)
+        _require_finite(device)
         super().__init__(device=device, **source_data)
 
     def __getattr__(self, name: str) -> Any:
@@ -102,22 +121,30 @@ class DRV2605Source(HardwareSource):
     def _on_stimulus(self, stimulus: BaseStimulus) -> None:
         """Run ``stimulus`` on the driver and copy each edge into this buffer.
 
+        Capture starts before the stimulus thread. Edges queued after that
+        thread finishes are still copied.
+
         Parameters
         ----------
         stimulus : BaseStimulus
-            Ignored when it is not a :class:`DRV2605Stimulus`. The driver
-            ignores it as well.
+            Recorded when it is a :class:`DRV2605Stimulus`. Any other
+            stimulus is started on the driver and not copied into this buffer.
+
+        Raises
+        ------
+        ValueError
+            If the driver is no longer set to finite acquisition.
         """
         device = self.device
         if not isinstance(device, BaseStimulator):
             return
-        device.start_stimulus(stimulus)
         if not isinstance(stimulus, DRV2605Stimulus) or not isinstance(device, DRV2605):
+            device.start_stimulus(stimulus)
             return
-        if device.acquisition_type != AcquisitionType.FINITE:
-            return
+        _require_finite(device)
         device.start_capture()
         try:
+            device.start_stimulus(stimulus)
             while device.stimulus_running:
                 if not self._take_edge(device):
                     precise_sleep(_EDGE_POLL_S)
