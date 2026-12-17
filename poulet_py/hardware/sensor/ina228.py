@@ -120,7 +120,7 @@ class INA228(BaseHardware):
         7-bit I2C address. Default is ``0x40``.
     sample_rate : int, optional
         Target samples per second, from 1 to 10000. Default is 10.
-        The constructor field is ``sample_rate``.
+        ``sample_rate_Hz`` raises ``ValueError``. Use ``sample_rate``.
     skip_reset : bool, optional
         Forwarded to the Adafruit driver. Default is False.
     bus_frequency : int, optional
@@ -213,8 +213,15 @@ class INA228(BaseHardware):
             in is not closed.
         **data
             Settings documented on this class, including ``address`` and
-            ``acquisition_type``.
+            ``acquisition_type``. ``sample_rate_Hz`` is rejected.
+
+        Raises
+        ------
+        ValueError
+            ``sample_rate_Hz`` was passed. The field is ``sample_rate``.
         """
+        if "sample_rate_Hz" in data:
+            raise ValueError("sample_rate_Hz is not a setting. Use sample_rate.")
         super().__init__(**data)
         self._i2c = i2c
 

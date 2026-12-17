@@ -52,9 +52,9 @@ class INA228Source(HardwareSource):
     chunk into its own buffer as ``timestamp`` and ``bus_voltage``. The
     device ring buffer calls that voltage ``data``. Passing ``device``
     uses that monitor; otherwise one is built from the remaining settings.
-    ``sample_rate`` is the device field. After repeated read failures the
-    device stops capture and this source raises ``RuntimeError`` instead
-    of an empty ring.
+    ``sample_rate`` is the device field. ``sample_rate_Hz`` raises
+    ``ValueError``. After repeated read failures the device stops capture
+    and this source raises ``RuntimeError`` instead of an empty ring.
 
     Parameters
     ----------
@@ -91,8 +91,16 @@ class INA228Source(HardwareSource):
             Device settings (``address``, ``sample_rate``, ``mode``, and so
             on) and source settings (``buffer_size``, ``trial_filter``).
             ``buffer_size`` is applied to both when this source builds the
-            device.
+            device. ``sample_rate_Hz`` is rejected.
+
+        Raises
+        ------
+        ValueError
+            ``sample_rate_Hz`` was passed, or an ``i2c`` bus or device
+            setting was passed beside an existing device.
         """
+        if "sample_rate_Hz" in kwargs:
+            raise ValueError("sample_rate_Hz is not a setting. Use sample_rate.")
         if device is None:
             device_kwargs, source_kwargs = _split_settings(kwargs)
             device_kwargs.setdefault("name", name)

@@ -456,6 +456,16 @@ def test_source_wrapper_keeps_bus_voltage(bus: FakeI2C) -> None:
     source.close()
 
 
+def test_sample_rate_hz_is_rejected() -> None:
+    with pytest.raises(ValueError, match=r"Use sample_rate"):
+        INA228(sample_rate_Hz=50)
+    with pytest.raises(ValueError, match=r"Use sample_rate"):
+        INA228Source("ina228_mouse", sample_rate_Hz=50)
+    device = INA228()
+    with pytest.raises(ValueError, match=r"Use sample_rate"):
+        INA228Source("ina228_mouse", device=device, sample_rate_Hz=50)
+
+
 def test_source_accepts_an_existing_device(bus: FakeI2C) -> None:
     device = INA228(
         i2c=bus,
