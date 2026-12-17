@@ -35,6 +35,11 @@ class _FaultyOscilloscope(Oscilloscope):
         raise RuntimeError("startup failed")
 
 
+def test_link_axes_defaults_to_true() -> None:
+    assert Oscilloscope(size=_WINDOW, theme="dark").link_axes is True
+    assert Viewer(size=_WINDOW, theme="dark").link_axes is True
+
+
 def _wait_until_reset_clears(scope: Oscilloscope | Viewer) -> None:
     deadline = monotonic() + _RESET_TIMEOUT
     while scope._reset_requested.is_set() and monotonic() < deadline:

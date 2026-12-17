@@ -225,8 +225,8 @@ class BaseVisualizer[PacketT](BaseClass):
         description="Panels per row. None keeps a roughly square grid.",
     )
     link_axes: bool = Field(
-        default=False,
-        description="Link x and y zoom and pan across panels.",
+        default=True,
+        description=("Link x and y zoom and pan across panels. The default shares the time axis."),
     )
     show_axes: bool = Field(
         default=True,

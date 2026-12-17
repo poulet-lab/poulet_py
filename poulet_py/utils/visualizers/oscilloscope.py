@@ -531,8 +531,9 @@ class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
 
     ``show_axes`` draws y ticks on every panel and the time axis on the
     bottom panel. False hides both axes. ``link_axes`` links x and y
-    across panels. ``show_stats`` adds the trace count and the latest x
-    to each panel title.
+    across panels and defaults to True, so the time axis is shared.
+    ``show_stats`` adds the trace count and the latest x to each panel
+    title.
     """
 
     title: str = Field(default="Oscilloscope")
