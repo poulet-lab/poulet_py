@@ -5,7 +5,7 @@ from time import monotonic_ns
 from typing import Any, Literal
 
 from numpy import array, ndarray
-from pydantic import Field, PrivateAttr
+from pydantic import Field, PrivateAttr, field_validator
 
 from poulet_py import LOGGER, precise_sleep
 from poulet_py.hardware.common import SAMPLE_SPEC, AcquisitionType, BaseHardware
@@ -46,9 +46,11 @@ _CR0_REG = 0x00
 _CR0_AUTOCONVERT = 0x80
 _CR0_1SHOT = 0x40
 _CR0_OCFAULT0 = 0x10
+_CR0_FILTER_50HZ = 0x01
 _CR1_REG = 0x01
+_CR1_AVG_MASK = 0x70
 _CR1_TYPE_MASK = 0x0F
-_CR1_KEEP_MASK = 0xF0
+_CR1_RESERVED_MASK = 0x80
 _MASK_REG = 0x02
 _CJHF_REG = 0x03
 _CJLF_REG = 0x04
@@ -79,6 +81,30 @@ _REFERENCE_BYTES = 2
 _LINEAR_BYTES = 3
 _SAMPLE_INTERVAL_S = 0.1
 _ONESHOT_POLL_S = 0.01
+_SPI_LOCK_TIMEOUT_S = 0.5
+_SPI_LOCK_POLL_S = 0.005
+_CONVERSION_MARGIN_NUMERATOR = 3
+_CONVERSION_MARGIN_DENOMINATOR = 2
+_NS_PER_US = 1_000
+_TCONV_MAX_US: dict[tuple[int, bool], int] = {
+    (60, True): 155_000,
+    (50, True): 185_000,
+    (60, False): 90_000,
+    (50, False): 110_000,
+}
+_AVERAGE_STEP_US: dict[tuple[int, bool], int] = {
+    (60, True): 33_330,
+    (50, True): 40_000,
+    (60, False): 16_670,
+    (50, False): 20_000,
+}
+_AVGSEL: dict[int, int] = {
+    1: 0x00,
+    2: 0x10,
+    4: 0x20,
+    8: 0x30,
+    16: 0x40,
+}
 _DATA_SPEC: SAMPLE_SPEC = [
     ("temperature", "float32"),
     ("reference", "float32"),
@@ -96,10 +122,58 @@ _FAULT_NAMES = (
 )
 
 
+class _CaptureStoppedError(Exception):
+    """A stop request ended a conversion or SPI lock wait."""
+
+
+def _conversion_limit_ns(averaging: int, cr0: int) -> int:
+    """Return the conversion deadline for ``cr0`` and ``averaging``.
+
+    The MAX31856 datasheet maximum ``tCONV`` is 155 ms at 60 Hz or 185 ms
+    at 50 Hz for a one-shot or the first automatic conversion, and 90 ms
+    or 110 ms for later automatic conversions. Each extra average adds
+    33.33 ms or 40 ms on a one-shot, and 16.67 ms or 20 ms in automatic
+    mode. The deadline is that maximum plus a one-half margin. Bit 7 of
+    ``cr0`` is automatic conversion. Bit 0 is the 50 Hz filter.
+
+    Parameters
+    ----------
+    averaging : int
+        Sample count programmed in CR1 bits 6:4.
+    cr0 : int
+        CR0 value for the conversion that is about to run.
+
+    Returns
+    -------
+    int
+        Deadline in nanoseconds.
+    """
+    automatic = bool(cr0 & _CR0_AUTOCONVERT)
+    filter_hz = 50 if (cr0 & _CR0_FILTER_50HZ) else 60
+    key = (filter_hz, not automatic)
+    duration_us = _TCONV_MAX_US[key] + (averaging - 1) * _AVERAGE_STEP_US[key]
+    margined_us = duration_us * _CONVERSION_MARGIN_NUMERATOR // _CONVERSION_MARGIN_DENOMINATOR
+    return margined_us * _NS_PER_US
+
+
+def _conversion_timeout_message(averaging: int, cr0: int, limit_ns: int) -> str:
+    """Describe a conversion that exceeded ``limit_ns``."""
+    automatic = bool(cr0 & _CR0_AUTOCONVERT)
+    filter_hz = 50 if (cr0 & _CR0_FILTER_50HZ) else 60
+    mode = "automatic" if automatic else "one-shot"
+    limit_s = limit_ns / 1_000_000_000
+    return (
+        f"MAX31856 conversion timed out after {limit_s:.3f}s "
+        f"(averaging={averaging}, {filter_hz} Hz, {mode})"
+    )
+
+
 class ThermocoupleType(int, Enum):
     """Thermocouple type field written to CR1.
 
     Values match the MAX31856 datasheet and Adafruit's ``ThermocoupleType``.
+    ``G8`` and ``G32`` are the datasheet voltage-gain codes. ``MAX31856``
+    rejects them for temperature reads.
 
     Members
     -------
@@ -119,21 +193,31 @@ class ThermocoupleType(int, Enum):
     G32 = 0b1100
 
 
+def _require_temperature_type(value: ThermocoupleType) -> ThermocoupleType:
+    """Return ``value`` or reject a voltage-mode code."""
+    if value in (ThermocoupleType.G8, ThermocoupleType.G32):
+        raise ValueError(
+            "MAX31856 G8 and G32 select voltage modes, not temperatures in degrees Celsius"
+        )
+    return value
+
+
 class MAX31856(BaseHardware):
     """SPI thermocouple amplifier.
 
-    ``open`` writes the thermocouple type and the fault thresholds, then
-    reads one conversion at a time. Continuous acquisition is the default:
-    the previous source started sampling inside ``open``, and
-    ``BaseHardware`` only starts that thread for continuous mode.
+    ``open`` writes the thermocouple type, the averaging field, and the
+    fault thresholds, then reads one conversion at a time. Continuous
+    acquisition is the default: the previous source started sampling
+    inside ``open``, and ``BaseHardware`` only starts that thread for
+    continuous mode.
 
     Each buffered sample has ``timestamp`` and ``data``. ``data`` contains
     ``temperature`` and ``reference`` in degrees Celsius, both ``float32``,
-    and ``faults`` as the status byte read before that conversion.
+    and ``faults`` as the status byte read after that conversion.
 
-    A bus assigned to ``_spi`` before ``open`` is used as-is and is not
-    closed. Otherwise ``open`` builds ``busio.SPI`` from the configured
-    pins.
+    A conversion wait uses the datasheet maximum for the programmed
+    average, mains filter, and one-shot or automatic mode, plus a margin.
+    The SPI lock wait is bounded and ends early when capture stops.
 
     Parameters
     ----------
@@ -143,20 +227,26 @@ class MAX31856(BaseHardware):
     buffer_size : int, optional
         Ring-buffer length. Default is 100.
     thermocouple_type : ThermocoupleType, optional
-        CR1 thermocouple type. Default is type K.
+        CR1 thermocouple type. ``G8`` and ``G32`` are voltage modes and
+        are rejected. Default is type K.
     baud_rate : int, optional
         SPI clock in Hz. Default is 500000.
     cs_pin, sclk, miso, mosi : object, optional
         Chip-select and SPI pins. Pin defaults are the board pins when
         the SPI library imported, and ``None`` when it did not.
     averaging : {1, 2, 4, 8, 16}, optional
-        Sample-average count kept from the previous source. Default is 1.
+        Samples averaged into each result. Written to CR1 bits 6:4 and
+        read back. Default is 1.
     temperature_thresholds : tuple of float, optional
         Thermocouple low and high fault limits in degrees Celsius.
         Default is ``(-2.0, 40.0)``.
     reference_temperature_thresholds : tuple of float, optional
         Cold-junction low and high fault limits in degrees Celsius.
         Default is ``(-2.0, 40.0)``.
+    spi : object, optional
+        Borrowed SPI bus. Stored privately and left open on ``close``.
+        When omitted, ``open`` builds ``busio.SPI`` from the configured
+        pins and closes that bus.
     """
 
     acquisition_type: AcquisitionType = Field(
@@ -174,7 +264,7 @@ class MAX31856(BaseHardware):
     mosi: Any = Field(default=MOSI, description="SPI MOSI pin")
     averaging: Literal[1, 2, 4, 8, 16] = Field(
         default=1,
-        description=("Number of samples averaged together in each result. No averaging by default"),
+        description="Samples averaged into each result. Written to CR1 bits 6:4.",
     )
     temperature_thresholds: tuple[float, float] = Field(
         default=(-2.0, 40.0),
@@ -190,6 +280,29 @@ class MAX31856(BaseHardware):
     _cs: Any = PrivateAttr(default=None)
     _internal_cs: bool = PrivateAttr(default=False)
 
+    @field_validator("thermocouple_type")
+    @classmethod
+    def _temperature_type(cls, value: ThermocoupleType) -> ThermocoupleType:
+        """Reject voltage-mode codes before a temperature acquisition."""
+        return _require_temperature_type(value)
+
+    def __init__(self, **data: Any) -> None:
+        """Create the amplifier.
+
+        Parameters
+        ----------
+        **data : Any
+            Model fields, plus optional ``spi``. ``spi`` is a borrowed
+            SPI bus. It is stored privately and is not closed by this
+            device. When it is omitted, ``open`` builds a bus from the
+            configured pins and closes that bus.
+        """
+        spi = data.pop("spi", None)
+        super().__init__(**data)
+        if spi is not None:
+            self._spi = spi
+            self._internal_spi = False
+
     def _get_sample_spec(self) -> SAMPLE_SPEC:
         """Return the ``data`` fields stored for one conversion."""
         return [("data", _DATA_SPEC)]
@@ -201,7 +314,8 @@ class MAX31856(BaseHardware):
         self._configure()
 
     def _close(self) -> None:
-        """Release a bus and chip select this device created."""
+        """Release capture and any bus or chip select this device created."""
+        self._is_capturing = False
         if self._internal_cs:
             chip_select = self._cs
             self._cs = None
@@ -234,9 +348,12 @@ class MAX31856(BaseHardware):
         """
         if self._stop_acquisition_event.is_set():
             return None
-        faults = self._read_register(_SR_REG, 1)[0]
-        if not self._perform_one_shot():
+        _require_temperature_type(self.thermocouple_type)
+        try:
+            self._perform_one_shot()
+        except _CaptureStoppedError:
             return None
+        faults = self._read_register(_SR_REG, 1)[0]
         timestamp = monotonic_ns()
         temperature = self._read_high_res_temperature()
         reference = self._read_reference_temperature()
@@ -253,7 +370,7 @@ class MAX31856(BaseHardware):
         return array([timestamp], dtype="uint64"), sample
 
     def _ensure_spi(self) -> None:
-        """Create ``busio.SPI`` when the caller did not supply ``_spi``."""
+        """Create ``busio.SPI`` when the constructor did not receive a bus."""
         if self._spi is not None:
             return
         if SPI is None:
@@ -282,11 +399,19 @@ class MAX31856(BaseHardware):
         self._write_reference_thresholds()
 
     def _write_thermocouple_type(self) -> None:
-        """Replace the CR1 type nibble and leave the other bits alone."""
-        config = self._read_u8(_CR1_REG)
-        config &= _CR1_KEEP_MASK
+        """Program the CR1 type and averaging bits, then check the average."""
+        _require_temperature_type(self.thermocouple_type)
+        config = self._read_u8(_CR1_REG) & _CR1_RESERVED_MASK
+        config |= _AVGSEL[self.averaging]
         config |= int(self.thermocouple_type) & _CR1_TYPE_MASK
         self._write_u8(_CR1_REG, config)
+        readback = self._read_u8(_CR1_REG) & _CR1_AVG_MASK
+        expected = _AVGSEL[self.averaging]
+        if readback != expected:
+            raise RuntimeError(
+                "MAX31856 averaging readback "
+                f"{readback:#04x} does not match {self.averaging} samples ({expected:#04x})"
+            )
 
     def _write_temperature_thresholds(self) -> None:
         """Write the thermocouple fault window in sixteenths of a degree."""
@@ -304,24 +429,34 @@ class MAX31856(BaseHardware):
         self._write_u8(_CJLF_REG, int(low))
         self._write_u8(_CJHF_REG, int(high))
 
-    def _perform_one_shot(self) -> bool:
+    def _perform_one_shot(self) -> None:
         """Start one conversion and wait until the chip clears the bit.
 
-        Returns
-        -------
-        bool
-            ``True`` when the conversion finished. ``False`` when capture
-            stopped while the one-shot bit was still set.
+        The wait is the datasheet maximum for the programmed mains filter,
+        conversion mode, and average, plus a margin.
+
+        Raises
+        ------
+        TimeoutError
+            The one-shot bit stayed set past that deadline.
+        _CaptureStoppedError
+            Capture was asked to stop before the bit cleared.
         """
         config = self._read_u8(_CR0_REG)
         config &= ~_CR0_AUTOCONVERT
         config |= _CR0_1SHOT
         self._write_u8(_CR0_REG, config)
-        while not self._stop_acquisition_event.is_set():
-            if not self._read_u8(_CR0_REG) & _CR0_1SHOT:
-                return True
+        programmed = config & ~_CR0_1SHOT
+        limit_ns = _conversion_limit_ns(self.averaging, programmed)
+        deadline = monotonic_ns() + limit_ns
+        while self._read_u8(_CR0_REG) & _CR0_1SHOT:
+            if self._stop_acquisition_event.is_set():
+                raise _CaptureStoppedError
+            if monotonic_ns() >= deadline:
+                raise TimeoutError(
+                    _conversion_timeout_message(self.averaging, programmed, limit_ns)
+                )
             precise_sleep(_ONESHOT_POLL_S)
-        return False
 
     def _read_high_res_temperature(self) -> float:
         """Return the linearized thermocouple temperature in degrees Celsius."""
@@ -357,6 +492,26 @@ class MAX31856(BaseHardware):
         command = (address | _SPI_WRITE_BIT) & _BYTE_MASK
         self._transfer(bytes((command, value & _BYTE_MASK)))
 
+    def _wait_for_spi_lock(self, spi: Any) -> None:
+        """Wait until ``spi`` locks, stop is requested, or the wait times out.
+
+        Raises
+        ------
+        TimeoutError
+            The bus stayed locked for the lock timeout.
+        _CaptureStoppedError
+            Capture was asked to stop while the bus was locked.
+        """
+        deadline = monotonic_ns() + int(_SPI_LOCK_TIMEOUT_S * 1_000_000_000)
+        while not spi.try_lock():
+            if self._stop_acquisition_event.is_set():
+                raise _CaptureStoppedError
+            if monotonic_ns() >= deadline:
+                raise TimeoutError(
+                    "MAX31856 timed out waiting for the SPI bus lock held by another device"
+                )
+            precise_sleep(_SPI_LOCK_POLL_S)
+
     def _transfer(self, payload: bytes, read_length: int = 0) -> bytes:
         """Lock the bus, optional chip select, write, and optional read.
 
@@ -375,8 +530,7 @@ class MAX31856(BaseHardware):
         spi = self._spi
         if spi is None:
             raise RuntimeError("MAX31856 SPI bus is not open")
-        while not spi.try_lock():
-            pass
+        self._wait_for_spi_lock(spi)
         try:
             spi.configure(baudrate=self.baud_rate, polarity=0, phase=1)
             chip_select = self._cs

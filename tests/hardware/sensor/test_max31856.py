@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Iterator
+from threading import Thread
 from time import monotonic, sleep
 from typing import Any
 
@@ -41,6 +42,9 @@ class _FakeSpi:
         self.phase = 0
         self._locked = False
         self._read_at: int | None = None
+        self.lock_held = False
+        self.clear_oneshot = True
+        self.fault_after_conversion: int | None = None
 
     def load_conversion(self, linear: bytes, reference: bytes, faults: int = 0) -> None:
         """Place one linearized temperature, cold junction, and status byte."""
@@ -49,8 +53,8 @@ class _FakeSpi:
         self.regs[0x0F] = faults
 
     def try_lock(self) -> bool:
-        """Return False when this bus is already locked."""
-        if self._locked:
+        """Return False when this bus is already locked or held elsewhere."""
+        if self.lock_held or self._locked:
             return False
         self._locked = True
         return True
@@ -98,10 +102,22 @@ class _FakeSpi:
         self.deinit_count += 1
 
     def _store(self, address: int, value: int) -> None:
-        if address == _CR0:
-            value &= ~_ONESHOT
+        if address == _CR0 and value & _ONESHOT:
+            if self.fault_after_conversion is not None:
+                self.regs[0x0F] = self.fault_after_conversion & 0xFF
+            if self.clear_oneshot:
+                value &= ~_ONESHOT
         if 0 <= address < len(self.regs):
             self.regs[address] = value & 0xFF
+
+
+class _DropAverageSpi(_FakeSpi):
+    """Stores CR1 with the averaging bits cleared."""
+
+    def _store(self, address: int, value: int) -> None:
+        if address == 0x01:
+            value &= ~0x70
+        super()._store(address, value)
 
 
 class _ChipSelect:
@@ -128,8 +144,7 @@ def _invalid(**kwargs: Any) -> MAX31856:
 def _bus(**kwargs: Any) -> tuple[MAX31856, _FakeSpi]:
     fake = _FakeSpi()
     fake.load_conversion(_LINEAR, _REFERENCE)
-    device = MAX31856(**kwargs)
-    device._spi = fake
+    device = MAX31856(spi=fake, **kwargs)
     return device, fake
 
 
@@ -226,7 +241,7 @@ def test_close_before_open_is_safe() -> None:
     assert not device.is_open
 
 
-def test_close_then_reopen_keeps_an_injected_bus() -> None:
+def test_close_then_reopen_keeps_a_borrowed_bus() -> None:
     device, fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
     device.open()
     first = device.read_sample()
@@ -335,3 +350,142 @@ def test_existing_import_paths() -> None:
     assert SourcesThermocoupleType is ThermocoupleType
     assert SourceThermocoupleType is ThermocoupleType
     assert sensor_pkg.MAX31856 is MAX31856
+
+
+def test_conversion_deadline_follows_datasheet_settings() -> None:
+    cr0 = max31856_module._CR0_OCFAULT0
+    one_shot_60 = max31856_module._conversion_limit_ns(1, cr0)
+    one_shot_50 = max31856_module._conversion_limit_ns(1, cr0 | max31856_module._CR0_FILTER_50HZ)
+    automatic_60 = max31856_module._conversion_limit_ns(1, cr0 | max31856_module._CR0_AUTOCONVERT)
+    averaged = max31856_module._conversion_limit_ns(16, cr0)
+    assert one_shot_60 == 232_500_000
+    assert one_shot_50 == 277_500_000
+    assert automatic_60 == 135_000_000
+    assert averaged == 982_425_000
+    assert one_shot_50 > one_shot_60 > automatic_60
+    assert averaged > one_shot_60
+
+
+def test_stuck_conversion_times_out() -> None:
+    device, fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
+    fake.clear_oneshot = False
+    device.open()
+    elapsed = 0.0
+    try:
+        started = monotonic()
+        with pytest.raises(TimeoutError, match="conversion") as caught:
+            device.read_sample()
+        elapsed = monotonic() - started
+        message = str(caught.value)
+        assert "averaging=1" in message
+        assert "60 Hz" in message
+        assert "one-shot" in message
+    finally:
+        device.close()
+    assert 0.15 < elapsed < 1.0
+
+
+def test_spi_lock_held_by_another_device_times_out() -> None:
+    device, fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
+    device.open()
+    fake.lock_held = True
+    elapsed = 0.0
+    try:
+        started = monotonic()
+        with pytest.raises(TimeoutError, match="another device"):
+            device.read_sample()
+        elapsed = monotonic() - started
+    finally:
+        device.close()
+    assert 0.4 < elapsed < 1.5
+
+
+def test_spi_lock_wait_observes_the_stop_event() -> None:
+    device, fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
+    device.open()
+    fake.lock_held = True
+
+    def stop_soon() -> None:
+        sleep(0.05)
+        device._stop_acquisition_event.set()
+
+    starter = Thread(target=stop_soon)
+    starter.start()
+    started = monotonic()
+    try:
+        sample = device.read_sample()
+    finally:
+        starter.join()
+        device.close()
+    assert sample is None
+    assert monotonic() - started < 0.4
+
+
+def test_averaging_is_programmed_in_cr1() -> None:
+    cases = (
+        (1, 0x00),
+        (2, 0x10),
+        (4, 0x20),
+        (8, 0x30),
+        (16, 0x40),
+    )
+    for samples, avgsel in cases:
+        device, fake = _bus(
+            acquisition_type=AcquisitionType.FINITE,
+            buffer_size=2,
+            thermocouple_type=ThermocoupleType.K,
+            averaging=samples,
+        )
+        device.open()
+        device.close()
+        assert fake.regs[0x01] & 0x70 == avgsel
+        assert fake.regs[0x01] & 0x0F == int(ThermocoupleType.K)
+
+
+def test_averaging_readback_mismatch_raises() -> None:
+    fake = _DropAverageSpi()
+    fake.load_conversion(_LINEAR, _REFERENCE)
+    device = MAX31856(
+        spi=fake,
+        acquisition_type=AcquisitionType.FINITE,
+        averaging=16,
+    )
+    with pytest.raises(RuntimeError, match="Failed to open") as caught:
+        device.open()
+    cause = caught.value.__cause__
+    assert isinstance(cause, RuntimeError)
+    assert "averaging" in str(cause)
+    assert not device.is_open
+
+
+def test_voltage_modes_are_rejected_for_temperature_reads() -> None:
+    for mode in (ThermocoupleType.G8, ThermocoupleType.G32):
+        with pytest.raises(ValidationError, match="voltage"):
+            _invalid(thermocouple_type=mode)
+
+
+def test_finite_reopen_after_armed_close_is_not_capturing() -> None:
+    device, _fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
+    device.open()
+    device.start_capture()
+    assert device.is_capturing
+    device.close()
+    device.open()
+    try:
+        assert device.is_open
+        assert not device.is_capturing
+    finally:
+        device.close()
+
+
+def test_fault_status_is_read_after_the_conversion() -> None:
+    device, fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
+    fake.regs[0x0F] = 0
+    fake.fault_after_conversion = _OPEN_TC
+    device.open()
+    try:
+        sample = device.read_sample()
+    finally:
+        device.close()
+    assert sample is not None
+    assert int(sample["data"]["faults"]) == _OPEN_TC
