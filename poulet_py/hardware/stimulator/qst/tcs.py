@@ -232,7 +232,7 @@ class TCS(BaseHardware, BaseStimulator):
                 max(1, min(999, stimulus.duration // 10)),
             )
 
-            completed = not stimulus.wait_phase_end()
+            completed = not stimulus.wait_state_end()
         finally:
             if not completed:
                 self._halt_stimulus()
