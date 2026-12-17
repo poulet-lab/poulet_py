@@ -2,6 +2,10 @@
 
 from typing import Any
 
+from numpy import ndarray, zeros
+from pydantic import PrivateAttr
+
+from poulet_py.hardware.common import SAMPLE_SPEC, AcquisitionType
 from poulet_py.hardware.sensor.max31856 import MAX31856, ThermocoupleType
 from poulet_py.io.sources.hardware import HardwareSource
 
@@ -17,19 +21,30 @@ _DEVICE_FIELDS = frozenset(
         "mosi",
         "reference_temperature_thresholds",
         "sclk",
+        "spi",
         "temperature_thresholds",
         "thermocouple_type",
     }
 )
+_SOURCE_SPEC: SAMPLE_SPEC = [
+    ("temperature", "float32"),
+    ("reference", "float32"),
+    ("faults", "uint8"),
+]
 
 
 class Max31856Source(HardwareSource):
     """Session source that opens and reads a :class:`MAX31856`.
 
+    The device ring keeps a nested ``data`` record. This source publishes
+    the flat session row ``timestamp``, ``temperature``, ``reference``,
+    and ``faults``.
+
     Pass ``device``, or pass the amplifier settings directly. Those
     settings build the device, which is the constructor the previous
     ``Max31856Source`` accepted. ``buffer_size`` is kept on this source
-    and copied onto a device this source builds.
+    and copied onto a device this source builds. ``spi`` is forwarded
+    when this source builds the device.
 
     Parameters
     ----------
@@ -43,11 +58,15 @@ class Max31856Source(HardwareSource):
         here. Default is 100.
     thermocouple_type, baud_rate, cs_pin, sclk, miso, mosi, averaging : optional
         Forwarded to :class:`MAX31856` when ``device`` is omitted.
+    spi : object, optional
+        Borrowed SPI bus forwarded to the device.
     temperature_thresholds, reference_temperature_thresholds : optional
         Fault windows forwarded to the device.
     acquisition_type : optional
         Forwarded to the device. The device default is continuous.
     """
+
+    _device_rows: ndarray[Any, Any] = PrivateAttr()
 
     def __init__(
         self,
@@ -66,7 +85,8 @@ class Max31856Source(HardwareSource):
             when omitted.
         **settings : Any
             Source fields and, when ``device`` is omitted, amplifier
-            settings. ``buffer_size`` is applied to both.
+            settings. ``buffer_size`` is applied to both. ``spi`` is an
+            amplifier setting.
         """
         device_settings: dict[str, Any] = {}
         for key in list(settings):
@@ -80,3 +100,35 @@ class Max31856Source(HardwareSource):
             names = ", ".join(sorted(device_settings))
             raise ValueError(f"Max31856Source received device and amplifier settings: {names}")
         super().__init__(name=name, device=device, **settings)
+
+    def _get_sample_spec(self) -> SAMPLE_SPEC:
+        """Return the flat session columns for one conversion."""
+        return list(_SOURCE_SPEC)
+
+    def _open(self) -> None:
+        """Open the amplifier and a scratch buffer for its nested ring."""
+        super()._open()
+        spec = self.device._get_sample_spec()
+        self._device_rows = zeros(
+            self.buffer_size,
+            dtype=[("timestamp", "uint64"), *spec],
+        )
+
+    def _continuous_acquisition(self) -> None:
+        """Publish queued conversions as flat session rows.
+
+        The device ring is read with ``timeout`` 0 so this thread takes
+        samples that are already buffered.
+        """
+        if self.device.acquisition_type is not AcquisitionType.CONTINUOUS:
+            return
+        count = self.device.read_many_sample(data=self._device_rows, timeout=0)
+        if count <= 0:
+            return
+        flat = zeros(count, dtype=[("timestamp", "uint64"), *_SOURCE_SPEC])
+        rows = self._device_rows[:count]
+        flat["timestamp"] = rows["timestamp"]
+        flat["temperature"] = rows["data"]["temperature"]
+        flat["reference"] = rows["data"]["reference"]
+        flat["faults"] = rows["data"]["faults"]
+        self._write_samples(flat)

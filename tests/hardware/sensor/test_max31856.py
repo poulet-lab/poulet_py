@@ -7,6 +7,7 @@ from time import monotonic, sleep
 from typing import Any
 
 import pytest
+from numpy import dtype
 from pydantic import ValidationError
 from pytest import LogCaptureFixture, MonkeyPatch
 
@@ -310,8 +311,9 @@ def test_source_wrapper_reads_continuous_samples() -> None:
             sleep(0.02)
         assert source._buffer_idx > 0, device._error
         row = source._buffer[0]
-        assert float(row["data"]["temperature"]) == pytest.approx(25.0)
-        assert float(row["data"]["reference"]) == pytest.approx(25.0)
+        assert float(row["temperature"]) == pytest.approx(25.0)
+        assert float(row["reference"]) == pytest.approx(25.0)
+        assert "data" not in (source._buffer.dtype.names or ())
     finally:
         source.close()
     assert not source.is_open
@@ -464,6 +466,22 @@ def test_voltage_modes_are_rejected_for_temperature_reads() -> None:
             _invalid(thermocouple_type=mode)
 
 
+def test_source_dtype_is_the_flat_session_row() -> None:
+    device, _fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=4)
+    source = Max31856Source(name="max31856", device=device, buffer_size=4)
+    source.open()
+    try:
+        sample_dtype = source._buffer.dtype
+        assert sample_dtype.names == ("timestamp", "temperature", "reference", "faults")
+        assert sample_dtype["timestamp"] == dtype("uint64")
+        assert sample_dtype["temperature"] == dtype("float32")
+        assert sample_dtype["reference"] == dtype("float32")
+        assert sample_dtype["faults"] == dtype("uint8")
+        assert device._buffer.dtype.names == ("timestamp", "data")
+    finally:
+        source.close()
+
+
 def test_finite_reopen_after_armed_close_is_not_capturing() -> None:
     device, _fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=2)
     device.open()
@@ -489,3 +507,17 @@ def test_fault_status_is_read_after_the_conversion() -> None:
         device.close()
     assert sample is not None
     assert int(sample["data"]["faults"]) == _OPEN_TC
+
+
+def test_source_forwards_a_borrowed_spi_bus() -> None:
+    fake = _FakeSpi()
+    source = Max31856Source(
+        name="tc",
+        spi=fake,
+        acquisition_type=AcquisitionType.FINITE,
+        buffer_size=2,
+    )
+    amplifier = source.device
+    assert isinstance(amplifier, MAX31856)
+    assert amplifier._spi is fake
+    assert amplifier._internal_spi is False
