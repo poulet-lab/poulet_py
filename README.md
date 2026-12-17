@@ -58,7 +58,8 @@ LOGGER.info("Starting trial...")
 
 ## Examples
 Check the examples/ folder for usage scripts, such as:
-* examples/oscilloscope.py – Oscilloscope like visualization.
+* examples/oscilloscope.py – live oscilloscope with synthetic signals.
+* examples/viewer.py – live image viewer with synthetic frames.
 
 ## Contributing
 We welcome contributions! Follow these guidelines:

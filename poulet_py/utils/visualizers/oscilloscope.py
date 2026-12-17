@@ -1,55 +1,39 @@
-try:
-    from multiprocessing import Event, get_context
-    from multiprocessing.context import SpawnProcess
-    from multiprocessing.queues import Queue
-    from multiprocessing.synchronize import Event as TypeEvent
-    from time import monotonic_ns
-    from typing import Any, Literal
+"""Live oscilloscope. Each ``add_data`` packet is one or more traces.
 
-    from darkdetect import isDark
+A plain array has shape ``(n, 1 + m)`` with x in column 0. A structured
+array is 1-D and its first field is x. Values are binned to min/max
+pairs over ``duration`` and drawn as a sweep.
+"""
+
+try:
+    from typing import Any
+
     from dearpygui.dearpygui import (
         add_inf_line_series,
         add_line_series,
         add_plot,
         add_plot_axis,
         add_plot_legend,
-        add_subplots,
         add_text,
-        add_window,
         bind_item_theme,
-        bind_theme,
         configure_item,
-        create_context,
-        create_viewport,
-        delete_item,
-        destroy_context,
         get_axis_limits,
         get_item_rect_min,
         get_item_rect_size,
         get_text_size,
-        is_dearpygui_running,
         is_item_hovered,
-        is_key_down,
-        is_mouse_button_double_clicked,
         is_mouse_button_down,
         move_item,
         mvInfLineSeries,
-        mvKey_R,
-        mvKey_Spacebar,
         mvLineSeries,
         mvMouseButton_Left,
         mvPlot_Location_NorthEast,
         mvXAxis,
         mvYAxis,
-        render_dearpygui_frame,
         set_axis_limits,
         set_axis_limits_auto,
         set_item_pos,
-        set_primary_window,
         set_value,
-        set_viewport_title,
-        setup_dearpygui,
-        show_viewport,
         tooltip,
     )
     from numpy import (
@@ -71,22 +55,14 @@ try:
         searchsorted,
     )
     from pydantic import BaseModel, Field, PrivateAttr
-    from screeninfo import ScreenInfoError, get_monitors
-    from screeninfo.common import Monitor
 
-    from poulet_py import LOGGER
-    from poulet_py.config import BaseClass
     from poulet_py.utils.visualizers.common import (
         _INVALID,
         _LOCK_FRAMES,
-        _MAX_CONSECUTIVE_FRAME_ERRORS,
-        _THEMES,
-        BG_DARK,
-        BG_WHITE,
         CURSOR_COLOR,
         PALETTE_DARK,
         PALETTE_WHITE,
-        _global_theme,
+        BaseVisualizer,
         _series_theme,
     )
 except ImportError as e:
@@ -98,10 +74,30 @@ Missing 'vis' module. Install options:
 """) from e
 
 
+_MIN_COLUMNS = 2
+_TABLE_NDIM = 2
+_MIN_BINS = 8
+_UNIT_PEAK = 1.0
+_SMALL_PEAK = 10.0
+_MIN_TICK_CHARS = 4
+_SIGN_CHAR = 1
+_DECIMAL_CHARS = 2
+_AXIS_EPSILON = 1e-9
+_AXIS_TOLERANCE = 1e-3
+_GROW_PAD = 0.25
+_STEADY_PAD = 0.1
+_SHRINK_RATIO = 0.5
+_BIN_LO = 0.25
+_BIN_HI = 0.75
+_TITLE_GAP = 12
+_TITLE_DROP = 6
+
+
 class Trace(BaseModel):
-    # TODO one buffer linear downscale?
+    """Min/max bins for one curve over a single sweep of ``duration``."""
+
     duration: float = Field(..., gt=0, description="Sweep length in x units")
-    n_bins: int = Field(..., ge=8)
+    n_bins: int = Field(..., ge=_MIN_BINS)
 
     _gid: ndarray[Any, Any] = PrivateAttr()
     _mn: ndarray[Any, Any] = PrivateAttr()
@@ -114,89 +110,113 @@ class Trace(BaseModel):
     _hi: float = PrivateAttr(default=float("-inf"))
 
     def model_post_init(self, context: Any, /) -> None:
-        n = self.n_bins
-        self._bin_w = self.duration / n
-        self._gid = full(n, _INVALID, dtype="int64")
-        self._mn = full(n, nan, dtype="float32")
-        self._mx = full(n, nan, dtype="float32")
+        """Allocate one slot per bin."""
+        n_bins = self.n_bins
+        self._bin_w = self.duration / n_bins
+        self._gid = full(n_bins, _INVALID, dtype="int64")
+        self._mn = full(n_bins, nan, dtype="float32")
+        self._mx = full(n_bins, nan, dtype="float32")
 
     @property
     def dirty(self) -> bool:
+        """True after ``add`` until ``xy`` is called."""
         return self._dirty
 
     @property
     def x_latest(self) -> float:
+        """Largest x passed to ``add``, or ``-inf`` when empty."""
         return self._x_latest
 
     @property
     def bounds(self) -> tuple[float, float] | None:
-        """(min, max) of the plotted values, or None when empty."""
+        """``(min, max)`` of the plotted values, or None when empty."""
         return self._bounds
 
     def add(self, x: ndarray[Any, Any], y: ndarray[Any, Any]) -> None:
-        """``x``: sorted float64 samples, ``y``: matching float32 values (NaN = gap)."""
+        """Bin sorted samples into min/max pairs.
+
+        Parameters
+        ----------
+        x : ndarray
+            Sorted float64 sample positions.
+        y : ndarray
+            Float32 values. Non-finite samples are ignored inside a bin.
+            Samples older than one sweep are dropped. A later sweep
+            overwrites a slot; a later chunk in the same bin merges by
+            min and max.
+        """
         if x.size == 0:
             return
-        n = self.n_bins
-        g = floor(x / self._bin_w).astype("int64")  # global bin id of every sample
-        starts = flatnonzero(concatenate(([True], g[1:] != g[:-1])))
-        gu = g[starts]
-        mn = fmin.reduceat(y, starts)  # NaN-ignoring (min, max) per bin
-        mx = fmax.reduceat(y, starts)
+        n_bins = self.n_bins
+        bin_ids = floor(x / self._bin_w).astype("int64")
+        starts = flatnonzero(concatenate(([True], bin_ids[1:] != bin_ids[:-1])))
+        unique_ids = bin_ids[starts]
+        lows = fmin.reduceat(y, starts)
+        highs = fmax.reduceat(y, starts)
 
-        first = int(searchsorted(gu, gu[-1] - n, side="right"))  # drop > 1 sweep old
-        gu, mn, mx = gu[first:], mn[first:], mx[first:]
-        slots = gu % n  # unique within one sweep
+        first = int(searchsorted(unique_ids, unique_ids[-1] - n_bins, side="right"))
+        unique_ids = unique_ids[first:]
+        lows = lows[first:]
+        highs = highs[first:]
+        slots = unique_ids % n_bins
 
-        old = self._gid[slots]
-        newer = gu > old  # new sweep over this slot -> overwrite
-        same = gu == old  # same bin continued across chunks -> merge
-        s = slots[newer]
-        self._gid[s], self._mn[s], self._mx[s] = gu[newer], mn[newer], mx[newer]
-        s = slots[same]
-        self._mn[s] = fmin(self._mn[s], mn[same])
-        self._mx[s] = fmax(self._mx[s], mx[same])
+        previous = self._gid[slots]
+        newer = unique_ids > previous
+        same = unique_ids == previous
+        fresh = slots[newer]
+        self._gid[fresh] = unique_ids[newer]
+        self._mn[fresh] = lows[newer]
+        self._mx[fresh] = highs[newer]
+        continued = slots[same]
+        self._mn[continued] = fmin(self._mn[continued], lows[same])
+        self._mx[continued] = fmax(self._mx[continued], highs[same])
 
-        self._g_latest = max(self._g_latest, int(gu[-1]))
+        self._g_latest = max(self._g_latest, int(unique_ids[-1]))
         self._x_latest = max(self.x_latest, float(x[-1]))
         self._dirty = True
 
     def xy(self) -> tuple[ndarray[Any, Any], ndarray[Any, Any]]:
-        """Points to draw: (min, max) pair per valid bin, in x order. Clears ``dirty``.
+        """Return the points to draw and clear ``dirty``.
 
-        Bins left of the newest one are this sweep, bins right of it are the previous sweep;
-        a NaN between them makes ImPlot draw a gap instead of a connecting line.
+        Each occupied bin becomes a (min, max) pair, in slot order. Bins
+        to the left of the newest sample belong to this sweep and bins to
+        the right belong to the previous one. A NaN between those groups
+        keeps the line from connecting across the wrap.
         """
         self._dirty = False
-        n = self.n_bins
+        n_bins = self.n_bins
         valid = (
-            (self._gid > self._g_latest - n)  # newer than one sweep
+            (self._gid > self._g_latest - n_bins)
             & (self._gid > _INVALID)
             & isfinite(self._mn)
             & isfinite(self._mx)
         )
         idx = flatnonzero(valid)
-        k = idx.size
-        if k == 0:
+        count = idx.size
+        if count == 0:
             self._bounds = None
             return empty(0), empty(0)
 
-        w = self._bin_w
-        px = empty(2 * k, "float64")
-        py = empty(2 * k, "float64")
-        px[0::2], px[1::2] = (idx + 0.25) * w, (idx + 0.75) * w
-        py[0::2], py[1::2] = self._mn[idx], self._mx[idx]
+        width = self._bin_w
+        px = empty(2 * count, "float64")
+        py = empty(2 * count, "float64")
+        px[0::2] = (idx + _BIN_LO) * width
+        px[1::2] = (idx + _BIN_HI) * width
+        py[0::2] = self._mn[idx]
+        py[1::2] = self._mx[idx]
         self._bounds = (float(py.min()), float(py.max()))
 
-        j = int(searchsorted(idx, self._g_latest % n, side="right"))
-        if 0 < j < k:
-            cut = 2 * j
+        split_at = int(searchsorted(idx, self._g_latest % n_bins, side="right"))
+        if 0 < split_at < count:
+            cut = 2 * split_at
             px = insert(px, cut, px[cut - 1])
             py = insert(py, cut, nan)
         return px, py
 
 
 class SeriesPanel(BaseModel):
+    """One sweep plot: its curves, cursor, and overlaid title."""
+
     name: str = Field(...)
     parent: int | str = Field(..., description="Dear PyGui subplots container")
     overlay: int | str = Field(..., description="Dear PyGui window")
@@ -204,17 +224,22 @@ class SeriesPanel(BaseModel):
     x_label: str | None = Field(default=None)
     legend: bool = Field(default=True)
     show_x_axis: bool = Field(default=True)
+    show_y_axis: bool = Field(default=True)
+    show_stats: bool = Field(
+        default=False,
+        description="Append the trace count and the latest x to the title.",
+    )
     dark: bool = Field(default=True)
     static: bool = Field(default=False, description="True disables mouse interaction")
-
     y_lim: tuple[float, float] | None = Field(
-        default=None, description="Fixed (ymin, ymax). None = follow the data."
+        default=None,
+        description="Fixed (ymin, ymax). None follows the data.",
     )
     max_points: int = Field(default=2000, ge=16, description="Display points per trace")
     title_max_chars: int = Field(
         default=24,
         ge=4,
-        description="Panel names longer than this are truncated (full name on hover)",
+        description="Longer panel names are truncated. Hover shows the full name.",
     )
 
     _plot: int | str | None = PrivateAttr(default=None)
@@ -229,20 +254,28 @@ class SeriesPanel(BaseModel):
     _y_expected: tuple[float, float] | None = PrivateAttr(default=None)
     _bounds: tuple[float, float] | None = PrivateAttr(default=None)
     _title_pos: tuple[int, int] | None = PrivateAttr(default=None)
+    _char_w: float = PrivateAttr(default=7.0)
+    _title: Any = PrivateAttr(default=None)
+    _short_name: str = PrivateAttr(default="")
+    _shown_title: str = PrivateAttr(default="")
 
     @property
     def plot(self) -> Any:
+        """Dear PyGui plot item."""
         return self._plot
 
     @property
     def traces(self) -> dict[str, Trace]:
+        """Curves keyed by label."""
         return self._buffers
 
     @property
     def follows_y(self) -> bool:
+        """True while Y is still tracking the data instead of the user."""
         return self._follow_y
 
     def model_post_init(self, context: Any, /) -> None:
+        """Build the plot, axes, cursor, and title."""
         self._plot = add_plot(
             label=self.name,
             parent=self.parent,
@@ -256,52 +289,87 @@ class SeriesPanel(BaseModel):
             label=self.x_label or "",
             parent=self.plot,
             no_tick_labels=not self.show_x_axis,
+            no_tick_marks=not self.show_x_axis,
             no_label=not self.show_x_axis,
         )
-        self._y_axis = add_plot_axis(mvYAxis, parent=self.plot)
-
+        self._y_axis = add_plot_axis(
+            mvYAxis,
+            parent=self.plot,
+            no_tick_labels=not self.show_y_axis,
+            no_tick_marks=not self.show_y_axis,
+        )
         if self.legend:
-            add_plot_legend(parent=self._plot, location=mvPlot_Location_NorthEast, horizontal=True)
-
+            add_plot_legend(
+                parent=self._plot,
+                location=mvPlot_Location_NorthEast,
+                horizontal=True,
+            )
         self._cursor = add_inf_line_series([0], label="##cursor", parent=self._y_axis)
-        bind_item_theme(self._cursor, _series_theme(CURSOR_COLOR, mvInfLineSeries, weight=1.0))
-
+        bind_item_theme(
+            self._cursor,
+            _series_theme(CURSOR_COLOR, mvInfLineSeries, weight=1.0),
+        )
         self._make_title()
         self.reset_view()
 
     def feed(self, data: ndarray[Any, Any], labels: list[str]) -> None:
-        """``data``: structured array ("ts" + trace fields). Creates curves on first sight."""
+        """Append a structured array (``ts`` plus the trace fields).
+
+        Parameters
+        ----------
+        data : ndarray
+            Structured samples. The ``ts`` field is x.
+        labels : list of str
+            Trace fields to draw. A curve is created the first time a
+            label is seen.
+        """
+        timestamps = asarray(data["ts"], dtype="float64")
         for label in labels:
             if label not in self._buffers:
                 self._add_curve(label)
-            self._buffers[label].add(
-                asarray(data["ts"], dtype="float64"),
-                asarray(data[label], dtype="float32"),
-            )
+            self._buffers[label].add(timestamps, asarray(data[label], dtype="float32"))
 
-    # TODO update cursor even without data
-    def update(self) -> None:
-        """Redraw dirty curves, follow Y and move the cursor."""
-        dirty = [label for label, buf in self._buffers.items() if buf.dirty]
-        # if not dirty:
-        #     return
+    def update(self, now: float) -> None:
+        """Redraw dirty curves, follow Y, and move the cursor.
 
-        for label in dirty:
-            px, py = self._buffers[label].xy()
+        Parameters
+        ----------
+        now : float
+            Shared frame clock, in seconds. The sweep does not use it.
+            Nothing is drawn until the first ``feed``.
+        """
+        del now
+        if not self._buffers:
+            return
+        for label, buf in self._buffers.items():
+            if not buf.dirty:
+                continue
+            px, py = buf.xy()
             set_value(self._series[label], [px, py])
 
-        bounds = [b.bounds for b in self._buffers.values() if b.bounds is not None]
-        self._bounds = (min(b[0] for b in bounds), max(b[1] for b in bounds)) if bounds else None
-        if not (is_item_hovered(self.plot) and is_mouse_button_down(mvMouseButton_Left)):
-            self._follow_fit()  # not while the user is dragging this panel
+        bounds = [buf.bounds for buf in self._buffers.values() if buf.bounds is not None]
+        if bounds:
+            self._bounds = (min(item[0] for item in bounds), max(item[1] for item in bounds))
+        else:
+            self._bounds = None
+        dragging = is_item_hovered(self.plot) and is_mouse_button_down(mvMouseButton_Left)
+        if not dragging:
+            self._follow_fit()
 
-        x_latest = max(b.x_latest for b in self._buffers.values())
+        x_latest = max(buf.x_latest for buf in self._buffers.values())
         if isfinite(x_latest):
-            cx = x_latest % self.duration
-            set_value(self._cursor, [[cx]])
+            set_value(self._cursor, [[x_latest % self.duration]])
 
-    def tick(self) -> None:
-        """Every frame: keep the title in place, release locked axes, notice a user Y change."""
+    def tick(self, now: float) -> None:
+        """Keep the title in place, release locked axes, and notice a user Y change.
+
+        Parameters
+        ----------
+        now : float
+            Shared frame clock, in seconds. The sweep does not use it.
+        """
+        del now
+        self._refresh_title()
         self._place_title()
         if self.static:
             return
@@ -314,77 +382,102 @@ class SeriesPanel(BaseModel):
             if self._y_release == 0:
                 set_axis_limits_auto(self._y_axis)
         elif self._follow_y and self._y_expected is not None:
-            lo, hi = get_axis_limits(self._y_axis)
-            e_lo, e_hi = self._y_expected
-            tol = 1e-3 * max(e_hi - e_lo, 1e-9)
-            if abs(lo - e_lo) > tol or abs(hi - e_hi) > tol:
-                self._follow_y = False  # the user zoomed/panned Y: stop following
+            low, high = get_axis_limits(self._y_axis)
+            expected_low, expected_high = self._y_expected
+            tolerance = _AXIS_TOLERANCE * max(expected_high - expected_low, _AXIS_EPSILON)
+            moved = abs(low - expected_low) > tolerance or abs(high - expected_high) > tolerance
+            if moved:
+                self._follow_y = False
 
     def reset_view(self) -> None:
-        """X back to the full sweep; Y back to following the data (or ``y_lim``)."""
+        """Put X back on the full sweep and Y back on the data, or on ``y_lim``."""
         self._lock_x()
         self._y_release = 0
         self._y_expected = None
         if self.y_lim is not None:
             self._follow_y = False
             self._lock_y(*self.y_lim)
-        else:
-            self._follow_y = True
-            if self._bounds is None:
-                self._lock_y(-1.0, 1.0)
-            else:
-                self._follow_fit(force=True)
+            return
+        self._follow_y = True
+        if self._bounds is None:
+            self._lock_y(-1.0, 1.0)
+            return
+        self._follow_fit(force=True)
 
-    def set_show_x_axis(self, show: bool) -> None:
-        """Show/hide the x tick labels and x label (only the bottom panel keeps them)."""
-        configure_item(self._x_axis, no_tick_labels=not show, no_label=not show)
+    def set_show_x_axis(self, *, show: bool) -> None:
+        """Show or hide the x ticks and label.
+
+        Parameters
+        ----------
+        show : bool
+            True draws the time ticks. Only the bottom panel keeps them.
+        """
+        configure_item(
+            self._x_axis,
+            no_tick_labels=not show,
+            no_tick_marks=not show,
+            no_label=not show,
+        )
 
     def _lock_x(self) -> None:
         set_axis_limits(self._x_axis, 0, self.duration)
         self._x_release = 0 if self.static else _LOCK_FRAMES
 
-    def _lock_y(self, lo: float, hi: float) -> None:
-        set_axis_limits(self._y_axis, lo, hi)
-        self._y_expected = (lo, hi)
+    def _lock_y(self, low: float, high: float) -> None:
+        set_axis_limits(self._y_axis, low, high)
+        self._y_expected = (low, high)
         self._y_release = 0 if self.static else _LOCK_FRAMES
 
-    def _follow_fit(self, force: bool = False) -> None:
-        """Set Y to the data range (+padding) -- only when it no longer fits or is much smaller."""
+    def _follow_fit(self, *, force: bool = False) -> None:
+        """Fit Y to the data, with extra padding when the signal outgrows the view.
+
+        A lock blocks mouse input for a couple of frames, so a growing
+        signal must not re-lock on every frame. Padding is larger when
+        the data has just left the current limits.
+        """
         if self.y_lim is not None or not self._follow_y or self._bounds is None:
             return
         if self._y_release > 0 and not force:
             return
-        lo, hi = self._bounds
-        span = hi - lo
-        cur = self._y_expected
-        # Extra headroom when the data outgrows the view, so a drifting/growing signal
-        # does not re-lock (and block mouse input) every few frames.
-        grow = cur is not None and (lo < cur[0] or hi > cur[1])
-        frac = 0.25 if grow else 0.1
-        pad = frac * span if span > 1e-9 else max(frac * abs(hi), 1.0)
-        lo, hi = lo - pad, hi + pad
-        if (
-            force
-            or cur is None
-            or lo < cur[0]
-            or hi > cur[1]
-            or (hi - lo) < 0.5 * (cur[1] - cur[0])
-        ):
-            self._lock_y(lo, hi)
+        low, high = self._bounds
+        span = high - low
+        current = self._y_expected
+        growing = current is not None and (low < current[0] or high > current[1])
+        fraction = _GROW_PAD if growing else _STEADY_PAD
+        if span > _AXIS_EPSILON:
+            pad = fraction * span
+        else:
+            pad = max(fraction * abs(high), 1.0)
+        low, high = low - pad, high + pad
+        if current is None:
+            self._lock_y(low, high)
+            return
+        wider = low < current[0] or high > current[1]
+        shrunk = (high - low) < _SHRINK_RATIO * (current[1] - current[0])
+        if force or wider or shrunk:
+            self._lock_y(low, high)
 
     def _add_curve(self, label: str) -> None:
         palette = PALETTE_DARK if self.dark else PALETTE_WHITE
         color = palette[len(self._buffers) % len(palette)]
-        self._buffers[label] = Trace(duration=self.duration, n_bins=max(8, self.max_points // 2))
+        self._buffers[label] = Trace(
+            duration=self.duration,
+            n_bins=max(_MIN_BINS, self.max_points // 2),
+        )
         series = add_line_series([], [], label=label, parent=self._y_axis)
         bind_item_theme(series, _series_theme(color, mvLineSeries))
         self._series[label] = series
-        move_item(self._cursor, parent=self._y_axis)  # keep the cursor drawn last
+        move_item(self._cursor, parent=self._y_axis)
 
     def _make_title(self) -> None:
-        """Short left-aligned name over the plot; hovering it shows the full name if truncated."""
+        """Short name over the plot. Hover shows the full name when it was cut."""
         limit = self.title_max_chars
-        short = self.name if len(self.name) <= limit else self.name[: limit - 3] + "..."
+        if len(self.name) <= limit:
+            short = self.name
+        else:
+            short = self.name[: limit - 3] + "..."
+        self._short_name = short
+        self._shown_title = short
         text_size = get_text_size("0")
         self._char_w = float(text_size[0] if text_size else 7.0)
         self._title = add_text(short, parent=self.overlay, pos=(0, 0))
@@ -392,207 +485,127 @@ class SeriesPanel(BaseModel):
             with tooltip(self._title):
                 add_text(self.name)
 
+    def _refresh_title(self) -> None:
+        """Show the trace count and latest x when ``show_stats`` is set."""
+        text = self._short_name
+        if self.show_stats and self._buffers:
+            count = len(self._buffers)
+            latest = max(buf.x_latest for buf in self._buffers.values())
+            if isfinite(latest):
+                text = f"{self._short_name}  {count} tr  {latest:.3g}"
+            else:
+                text = f"{self._short_name}  {count} tr"
+        if text == self._shown_title:
+            return
+        self._shown_title = text
+        set_value(self._title, text)
+
     def _place_title(self) -> None:
-        """Anchor the title to the plot's top-left, just right of the y tick labels."""
+        """Anchor the title to the top-left of the plot, clear of the y ticks.
+
+        ImPlot does not expose the inner rectangle, so the tick width is
+        estimated from the current limits.
+        """
         size = get_item_rect_size(self.plot)
         if size[0] <= 1 or size[1] <= 1:
-            return  # not laid out yet
+            return
         left, top = get_item_rect_min(self.plot)
-        # Width of the y tick labels ("-0.5", "12", "1500"): digits + sign + a decimal for small
-        # ranges. Estimated from the limits (ImPlot exposes no inner-rect API), so titles line up.
-        lo, hi = get_axis_limits(self._y_axis)
-        peak = max(abs(lo), abs(hi))
-        digits = len(str(int(peak))) if peak >= 1 else 1
-        chars = max(4, digits + (1 if lo < 0 else 0) + (2 if peak < 10 else 0))
-        pos: tuple[int, int] = (round(left + chars * self._char_w + 12), round(top + 6))
+        low, high = get_axis_limits(self._y_axis)
+        peak = max(abs(low), abs(high))
+        digits = len(str(int(peak))) if peak >= _UNIT_PEAK else 1
+        extras = (_SIGN_CHAR if low < 0 else 0) + (_DECIMAL_CHARS if peak < _SMALL_PEAK else 0)
+        chars = max(_MIN_TICK_CHARS, digits + extras)
+        pos = (round(left + chars * self._char_w + _TITLE_GAP), round(top + _TITLE_DROP))
         if pos != self._title_pos:
             set_item_pos(self._title, list(pos))
             self._title_pos = pos
 
 
-class Oscilloscope(BaseClass):
+class Oscilloscope(BaseVisualizer[dict[str, ndarray[Any, Any]]]):
+    """Sweeping line plots for live signals.
+
+    ``add_data`` takes a mapping of dataset name to array. Shape, column
+    count, and dtype are checked in the caller. With ``split_traces``,
+    each column gets its own panel. Otherwise each dataset is one panel.
+    X runs from 0 to ``duration`` and wraps.
+
+    ``show_axes`` draws y ticks on every panel and the time axis on the
+    bottom panel. False hides both axes. ``link_axes`` links x and y
+    across panels and defaults to True, so the time axis is shared.
+    ``show_stats`` adds the trace count and the latest x to each panel
+    title.
+    """
+
     title: str = Field(default="Oscilloscope")
     duration: float = Field(default=20.0, gt=0, description="Sweep length in x units (seconds)")
     max_points: int = Field(
-        default=2000, ge=16, description="Display points per trace per duration"
+        default=2000,
+        ge=16,
+        description="Display points per trace per duration",
     )
-    max_panels: int = Field(default=64, gt=0, description="Safety cap on panel count")
     split_traces: bool = Field(
         default=True,
-        description="True: one panel per trace. False: one panel per dataset (key).",
+        description="True: one panel per trace. False: one panel per dataset.",
     )
-    legend: bool = Field(default=True, description="Name the traces of each panel")
     y_lim: tuple[float, float] | None = Field(
-        default=None, description="Fixed (ymin, ymax). None = auto-fit per panel."
+        default=None,
+        description="Fixed (ymin, ymax). None fits each panel to its data.",
     )
-    x_label: str | None = Field(default="Time (s)", description="Shown under the bottom panel only")
+    x_label: str | None = Field(
+        default="Time (s)",
+        description="Shown under the bottom panel only",
+    )
     title_max_chars: int = Field(
         default=24,
         ge=4,
-        description="Panel names longer than this are truncated (full name on hover)",
+        description="Longer panel names are truncated. Hover shows the full name.",
     )
-    interactive: bool = Field(default=True, description="Mouse zoom/pan/reset")
-    size: Literal["auto"] | tuple[int, int] = Field(default="auto")
-    theme: Literal["auto", "dark", "white"] = Field(default="auto")
-    queue_size: int = Field(default=1000, gt=0, description="Size of the internal queue")
+    columns: int | None = Field(
+        default=1,
+        ge=1,
+        description="Panels per row. The sweep layout uses one column.",
+    )
 
-    _size: tuple[int, int] = PrivateAttr(default=(1280, 720))
-    _dark: bool = PrivateAttr(default=True)
-    _window: Any = PrivateAttr(default=None)
-    _placeholder: Any = PrivateAttr(default=None)
-    _subplots: int | str | None = PrivateAttr(default=None)
-    _panels: dict[str, SeriesPanel] = PrivateAttr(default_factory=dict)
-    _rejected: set[str] = PrivateAttr(default_factory=set)
+    def _prepare_packet(
+        self,
+        data: dict[str, ndarray[Any, Any]],
+    ) -> dict[str, ndarray[Any, Any]] | None:
+        """Check and normalize arrays in the caller.
 
-    _osc_queue: Queue[tuple[int, dict[str, ndarray[Any, Any]]]] | None = PrivateAttr(default=None)
-    _osc_process: SpawnProcess | None = PrivateAttr(default=None)
-    _ready: TypeEvent = PrivateAttr(default_factory=Event)
-    _stop: TypeEvent = PrivateAttr(default_factory=Event)
-    _error: BaseException | None = PrivateAttr(default=None)
-    _started: bool = PrivateAttr(default=False)
-    _active: bool = PrivateAttr(default=False)
-    _paused: bool = PrivateAttr(default=False)
-    _title_paused: bool = PrivateAttr(default=False)
-    _reset_requested: TypeEvent = PrivateAttr(default_factory=Event)
-    _keys: dict[str, bool] = PrivateAttr(default_factory=dict)
-    _frame_errors: int = PrivateAttr(default=0)
-    _dropped: int = PrivateAttr(default=0)
-    _last_drop_log: float = PrivateAttr(default=0.0)
-
-    def model_post_init(self, context: Any, /) -> None:
-        if self.size == "auto":
-            try:
-                monitors: list[Monitor] = get_monitors()
-                monitor: Monitor = next(
-                    (m for m in monitors if getattr(m, "is_primary", False)), monitors[0]
-                )
-                self._size = (int(monitor.width * 0.9), int(monitor.height * 0.9))
-            except (ScreenInfoError, IndexError):
-                pass  # keep the 1280x720 fallback
-        else:
-            self._size = self.size
-
-        self._dark = self.theme == "dark" or (self.theme == "auto" and bool(isDark()))
-
-    @property
-    def is_open(self) -> bool:
-        return self._active and not self._stop.is_set()
-
-    def open(self) -> None:
-        if self.is_open:
-            return
-
-        self._reset()
-
-        ctx = get_context("spawn")
-        self._osc_queue = ctx.Queue(maxsize=self.queue_size)
-
-        self._osc_process = ctx.Process(
-            target=_oscilloscope_process,
-            args=(self.model_dump(), self._osc_queue, self._stop),
-            daemon=False,
-        )
-
-        self._osc_process.start()
-
-    def close(self) -> None:
-        """Ask the render loop to exit (it ends within one frame) and wait for it."""
-        self._stop.set()
-        if self._osc_process:
-            self._osc_process.join(5)
-            if self._osc_process.is_alive():
-                LOGGER.warning("Render thread still running after 5s")
-            else:
-                self._osc_process = None
-
-    def reset_view(self) -> None:
-        self._reset_requested.set()
-
-    def add_data(self, data: dict[str, ndarray[Any, Any]]) -> bool:
-        if not self._started:
-            raise RuntimeError(f"{type(self).__name__} needs to be opened first")
-
-        if self._stop.is_set():
-            return False
-
-        if not self._osc_queue:
-            return False
-
-        # TODO use internal ts?
-        if self._osc_queue.full():
-            self._dropped += 1
-            now = monotonic_ns()
-            if now - self._last_drop_log > 1.0:
-                LOGGER.warning("Oscilloscope queue full - dropped %d packet(s)", self._dropped)
-                self._last_drop_log = now
-        else:
-            self._osc_queue.put_nowait((monotonic_ns(), data))
-
-        return True
-
-    def _reset(self) -> None:
-        self._stop.clear()
-        self._ready.clear()
-        self._started = True
-        self._active = True
-        self._error = None
-        self._frame_errors = 0
-        self._paused = False
-        self._title_paused = False
-        self._reset_requested.clear()
-        self._keys = {}
-        self._rejected.clear()
-
-        if not self._osc_queue:
-            return
-
-        while True:
-            if self._osc_queue.empty():
-                break
-            self._osc_queue.get_nowait()
-
-        self._osc_queue = None
-
-    def _build_ui(self) -> None:
-        bind_theme(_global_theme(self._dark))
-        self._window = add_window(
-            no_title_bar=True, no_scrollbar=True, no_move=True, no_resize=True, no_collapse=True
-        )
-        self._placeholder = add_text("Waiting for data...", parent=self._window, indent=12)
+        A bad shape, column count, or dtype raises ``ValueError`` here.
+        ``None`` means every array was empty.
+        """
+        packet: dict[str, ndarray[Any, Any]] = {}
+        for name, values in data.items():
+            normalized = _normalize(name, values)
+            if normalized is not None:
+                packet[name] = normalized
+        if not packet:
+            return None
+        return packet
 
     def _add_panel(self, name: str) -> bool:
-        if len(self._panels) >= self.max_panels:
-            if name not in self._rejected:
-                self._rejected.add(name)
-                LOGGER.warning(
-                    "Maximum number of panels (%d) reached; ignoring %r", self.max_panels, name
-                )
+        """Add a sweep panel. The previous bottom panel loses its x axis."""
+        if not self._reserve_panel(name):
             return False
-
-        rows: int = len(self._panels) + 1
-        if self._subplots is None:
-            if self._placeholder is not None:
-                delete_item(self._placeholder)
-                self._placeholder = None
-            self._subplots = add_subplots(
-                rows, 1, parent=self._window, width=-1, height=-1, link_all_x=True
-            )
-        else:
-            configure_item(self._subplots, rows=rows)
-
         for previous in self._panels.values():
-            previous.set_show_x_axis(False)
-
-        if not self._subplots:
-            raise RuntimeError("No subplots found")
-
+            if isinstance(previous, SeriesPanel):
+                previous.set_show_x_axis(show=False)
+        subplots = self._ensure_subplots(
+            len(self._panels) + 1,
+            link_x=self.link_axes,
+            link_y=self.link_axes,
+        )
         self._panels[name] = SeriesPanel(
             name=name,
-            parent=self._subplots,
+            parent=subplots,
             overlay=self._window,
-            x_label="Time[s]",
+            duration=self.duration,
+            x_label=self.x_label,
             legend=self.legend,
-            show_x_axis=True,
+            show_x_axis=self.show_axes,
+            show_y_axis=self.show_axes,
+            show_stats=self.show_stats,
             dark=self._dark,
             static=not self.interactive,
             y_lim=self.y_lim,
@@ -602,199 +615,116 @@ class Oscilloscope(BaseClass):
         return True
 
     def _panel_names(self, key: str, labels: tuple[str, ...]) -> list[tuple[str, list[str]]]:
+        """Map a dataset to ``(panel name, trace labels)`` pairs."""
         if not self.split_traces or len(labels) == 1:
             return [(key, list(labels))]
         return [(f"{key}[{label}]", [label]) for label in labels]
 
     def _drain_queue(self) -> dict[str, ndarray[Any, Any]]:
-        if not self._osc_queue:
-            raise RuntimeError("No queue has been assinged")
-
         chunks: dict[str, list[ndarray[Any, Any]]] = {}
-        while True:
-            if self._osc_queue.empty():
-                break
-
-            ts, p = self._osc_queue.get_nowait()
-
-            for key, arr in p.items():
-                normalized = self._normalize(key, arr)
+        for packet in self._iter_ready_packets():
+            for key, arr in packet.items():
+                normalized = _normalize(key, arr)
                 if normalized is not None:
                     chunks.setdefault(key, []).append(normalized)
-
-        merged: dict[str, ndarray[Any, Any]] = {}
-        for key, items in chunks.items():
-            dtype = items[0].dtype
-            items = [a for a in items if a.dtype == dtype]
-            arr = items[0] if len(items) == 1 else concatenate(items)
-
-            if arr.size > 1 and (diff(arr["ts"]) < 0).any():
-                arr = arr[argsort(arr["ts"], kind="stable")]
-
-            merged[key] = arr
-
-        return merged
-
-    @staticmethod
-    def _normalize(name: str, arr: Any) -> ndarray[Any, Any] | None:
-        a = asarray(arr)
-        if a.ndim == 0:
-            a = a.reshape(1)
-
-        if a.dtype.names:  # structured: first field is x
-            if a.ndim != 1 or len(a.dtype.names) < 2:
-                raise ValueError(f"{name!r}: structured array needs 1-D data and >= 2 fields")
-            fields = a.dtype.names
-            x = a[fields[0]].astype("float64")
-            labels = list(fields[1:])
-            Y = column_stack([a[f].astype("float32") for f in labels])
-        else:  # plain: column 0 is x
-            if a.ndim != 2 or (len(a.shape) > 1 and a.shape[1] < 2):
-                raise ValueError(f"{name!r}: expected shape (n, 1 + m) with x in column 0")
-
-            x = a[:, 0].astype("float64")
-            Y = a[:, 1:].astype("float32")
-            labels = [str(i) for i in range(1, (len(a.shape) > 1 and a.shape[1]))]
-
-        if "ts" in labels:
-            raise ValueError(f"{name!r}: 'ts' is reserved for the x field")
-        if x.size == 0:
-            return None
-
-        ok = isfinite(x)
-        if not ok.all():
-            x, Y = x[ok], Y[ok]
-            if x.size == 0:
-                return None
-        Y[~isfinite(Y)] = nan  # NaN/inf become gaps
-        if x.size > 1 and (diff(x) < 0).any():
-            order = argsort(x, kind="stable")
-            x, Y = x[order], Y[order]
-
-        out = empty(x.size, dtype=[("ts", "f8")] + [(l, "f4") for l in labels])
-        out["ts"] = x
-        for j, label in enumerate(labels):
-            out[label] = Y[:, j]
-        return out
+        return {key: _merge_chunks(items) for key, items in chunks.items()}
 
     def _ensure_panels(self, data: dict[str, ndarray[Any, Any]]) -> None:
         for key, arr in data.items():
-            if not arr.dtype.names:
-                raise RuntimeError("Not structured array in data packet")
-
-            for name, _labels in self._panel_names(key, arr.dtype.names[1:]):
+            names = arr.dtype.names
+            if not names:
+                raise RuntimeError("Not a structured array in the data packet")
+            for name, _labels in self._panel_names(key, names[1:]):
                 if name not in self._panels and name not in self._rejected:
                     self._add_panel(name)
 
     def _ingest(self, data: dict[str, ndarray[Any, Any]]) -> None:
         for key, arr in data.items():
-            if not arr.dtype.names:
-                raise RuntimeError("Not structured array in data packet")
-
-            for name, labels in self._panel_names(key, arr.dtype.names[1:]):
+            names = arr.dtype.names
+            if not names:
+                raise RuntimeError("Not a structured array in the data packet")
+            for name, labels in self._panel_names(key, names[1:]):
                 panel = self._panels.get(name)
-                if panel is not None:
+                if isinstance(panel, SeriesPanel):
                     panel.feed(arr, labels=labels)
 
-    def _handle_input(self) -> None:
-        """Keyboard/mouse shortcuts, polled once per frame (render thread)."""
-        reset = self._reset_requested.is_set()
-        if self.interactive:
-            down = {"pause": is_key_down(mvKey_Spacebar), "reset": is_key_down(mvKey_R)}
-            pressed = {
-                k: v and not self._keys.get(k, False) for k, v in down.items()
-            }  # rising edge
-            self._keys = down
-            if pressed["pause"]:
-                self._paused = not self._paused
-            reset = reset or pressed["reset"]
-            if is_mouse_button_double_clicked(mvMouseButton_Left):
-                reset = reset or any(is_item_hovered(p.plot) for p in self._panels.values())
 
-        if reset:
-            self._reset_requested.clear()
-            for panel in self._panels.values():
-                panel.reset_view()
-
-        if self._paused != self._title_paused:
-            self._title_paused = self._paused
-            set_viewport_title(f"{self.title} [paused]" if self._paused else self.title)
-
-    def _frame(self) -> None:
-        try:
-            self._handle_input()
-
-            data = self._drain_queue()
-            if data:
-                self._ensure_panels(data)
-                self._ingest(data)
-
-            for panel in self._panels.values():
-                panel.tick()
-
-                if not self._paused:
-                    panel.update()
-
-            self._frame_errors = 0
-        except Exception:
-            LOGGER.exception("Oscilloscope frame failed")
-            self._frame_errors += 1
-            if self._frame_errors >= _MAX_CONSECUTIVE_FRAME_ERRORS:
-                LOGGER.error("Too many consecutive frame errors; stopping")
-                self._stop.set()
-
-    def _run(self) -> None:
-        context_created = False
-        try:
-            create_context()
-            context_created = True
-            _THEMES.clear()  # theme ids belong to one context; never reuse across sessions
-
-            self._build_ui()
-
-            create_viewport(
-                title=self.title,
-                width=self._size[0],
-                height=self._size[1],
-                clear_color=BG_DARK if self._dark else BG_WHITE,
-            )
-            setup_dearpygui()
-            show_viewport()
-            set_primary_window(self._window, value=True)
-            self._ready.set()
-
-            while is_dearpygui_running() and not self._stop.is_set():
-                self._frame()
-                render_dearpygui_frame()
-        except Exception as exc:
-            self._error = exc
-            LOGGER.exception(exc)
-        finally:
-            self._stop.set()
-            self._active = False
-            self._panels.clear()
-            self._subplots = self._window = self._placeholder = None
-            _THEMES.clear()
-            if context_created:
-                try:
-                    destroy_context()
-                except Exception:
-                    LOGGER.exception("destroy_context() failed")
-            self._ready.set()  # never leave open() waiting
+def _normalize(name: str, arr: Any) -> ndarray[Any, Any] | None:
+    """Return a 1-D array with a ``ts`` field and one float32 field per trace."""
+    values = asarray(arr)
+    if values.ndim == 0:
+        values = values.reshape(1)
+    if values.dtype.names:
+        timestamps, samples, labels = _from_structured(name, values)
+    else:
+        timestamps, samples, labels = _from_plain(name, values)
+    return _pack_samples(name, timestamps, samples, labels)
 
 
-def _oscilloscope_process(
-    config: dict[str, Any],
-    queue: Queue[tuple[int, dict[str, ndarray[Any, Any]]]],
-    stop_event: TypeEvent,
-) -> None:
-    osc = Oscilloscope(**config)
-    osc._osc_queue = queue
-    osc._stop = stop_event
+def _from_structured(
+    name: str,
+    values: ndarray[Any, Any],
+) -> tuple[ndarray[Any, Any], ndarray[Any, Any], list[str]]:
+    field_names = list(values.dtype.names or ())
+    if values.ndim != 1 or len(field_names) < _MIN_COLUMNS:
+        raise ValueError(f"{name!r}: structured array needs 1-D data and at least 2 fields")
+    for field in field_names:
+        field_dtype = values.dtype[field]
+        if field_dtype.base.kind not in "biuf":
+            raise ValueError(f"{name!r}: unsupported dtype {field_dtype}")
+    labels = field_names[1:]
+    timestamps = values[field_names[0]].astype("float64")
+    samples = column_stack([values[label].astype("float32") for label in labels])
+    return timestamps, samples, labels
 
-    try:
-        osc._run()
-    except Exception as e:
-        LOGGER.exception(e)
-    finally:
-        pass
+
+def _from_plain(
+    name: str,
+    values: ndarray[Any, Any],
+) -> tuple[ndarray[Any, Any], ndarray[Any, Any], list[str]]:
+    if values.ndim != _TABLE_NDIM or values.shape[1] < _MIN_COLUMNS:
+        raise ValueError(f"{name!r}: expected shape (n, 1 + m) with x in column 0")
+    if values.dtype.kind not in "biuf":
+        raise ValueError(f"{name!r}: unsupported dtype {values.dtype}")
+    timestamps = values[:, 0].astype("float64")
+    samples = values[:, 1:].astype("float32")
+    labels = [str(index) for index in range(1, values.shape[1])]
+    return timestamps, samples, labels
+
+
+def _pack_samples(
+    name: str,
+    timestamps: ndarray[Any, Any],
+    samples: ndarray[Any, Any],
+    labels: list[str],
+) -> ndarray[Any, Any] | None:
+    if "ts" in labels:
+        raise ValueError(f"{name!r}: 'ts' is reserved for the x field")
+    if timestamps.size == 0:
+        return None
+    finite_x = isfinite(timestamps)
+    if not finite_x.all():
+        timestamps = timestamps[finite_x]
+        samples = samples[finite_x]
+        if timestamps.size == 0:
+            return None
+    samples = samples.copy()
+    samples[~isfinite(samples)] = nan
+    if timestamps.size > 1 and (diff(timestamps) < 0).any():
+        order = argsort(timestamps, kind="stable")
+        timestamps = timestamps[order]
+        samples = samples[order]
+    out = empty(timestamps.size, dtype=[("ts", "f8"), *[(label, "f4") for label in labels]])
+    out["ts"] = timestamps
+    for index, label in enumerate(labels):
+        out[label] = samples[:, index]
+    return out
+
+
+def _merge_chunks(items: list[ndarray[Any, Any]]) -> ndarray[Any, Any]:
+    dtype = items[0].dtype
+    same = [item for item in items if item.dtype == dtype]
+    merged = same[0] if len(same) == 1 else concatenate(same)
+    if merged.size > 1 and (diff(merged["ts"]) < 0).any():
+        merged = merged[argsort(merged["ts"], kind="stable")]
+    return merged

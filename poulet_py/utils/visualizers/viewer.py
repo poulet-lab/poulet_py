@@ -1,55 +1,37 @@
+"""Live image viewer. Each ``add_data`` value is one camera or array.
+
+Accepted shapes are ``(H, W)``, ``(H, W, C)``, ``(T, H, W)`` and
+``(T, H, W, C)``, with ``C`` in 1, 3 or 4. ``fps is None`` shows the
+newest frame. A set ``fps`` plays the buffered frames at that rate.
+"""
+
 try:
     from collections import deque
-    from multiprocessing import Event, get_context
-    from multiprocessing.context import SpawnProcess
-    from multiprocessing.queues import Queue
-    from multiprocessing.synchronize import Event as TypeEvent
-    from time import monotonic, monotonic_ns
+    from math import ceil, sqrt
+    from time import monotonic
     from typing import Any, Literal, NamedTuple
 
-    from darkdetect import isDark
     from dearpygui.dearpygui import (
         add_image_series,
         add_plot,
         add_plot_axis,
         add_raw_texture,
-        add_subplots,
-        add_text,
         add_texture_registry,
-        add_window,
-        bind_theme,
         configure_item,
-        create_context,
-        create_viewport,
         delete_item,
-        destroy_context,
         get_item_rect_size,
-        is_dearpygui_running,
-        is_item_hovered,
-        is_key_down,
-        is_mouse_button_double_clicked,
         mvFormat_Float_rgba,
-        mvKey_R,
-        mvKey_Spacebar,
-        mvMouseButton_Left,
         mvXAxis,
         mvYAxis,
-        render_dearpygui_frame,
         set_axis_limits,
         set_axis_limits_auto,
-        set_primary_window,
         set_value,
-        set_viewport_title,
-        setup_dearpygui,
-        show_viewport,
     )
     from numpy import (
         array,
         asarray,
-        ceil,
         clip,
         copyto,
-        dtype,
         fmax,
         fmin,
         iinfo,
@@ -57,22 +39,16 @@ try:
         nan,
         nan_to_num,
         ndarray,
-        sqrt,
+        ones,
     )
-    from numpy._core.numeric import ones
+    from numpy import dtype as np_dtype
     from pydantic import Field, PrivateAttr, field_validator
-    from screeninfo import ScreenInfoError, get_monitors
 
-    from poulet_py import LOGGER
-    from poulet_py.config import BaseClass
     from poulet_py.utils.visualizers.common import (
         _CHANNELS,
         _LOCK_FRAMES,
-        _MAX_CONSECUTIVE_FRAME_ERRORS,
         _STATS_PERIOD,
-        BG_DARK,
-        BG_WHITE,
-        _global_theme,
+        BaseVisualizer,
     )
 except ImportError as e:
     raise ImportError("""
@@ -83,60 +59,145 @@ Missing 'vis' module. Install options:
 """) from e
 
 
+_IMAGE_NDIM = 2
+_STACK_NDIM = 3
+_VIDEO_NDIM = 4
+_RGBA_PLANES = 4
+_FLOAT32_BYTES = 4
+_RANGE_RELAX = 0.05
+_AXIS_CHROME_X = 62.0
+_BARE_CHROME_X = 14.0
+_AXIS_CHROME_Y = 56.0
+_BARE_CHROME_Y = 40.0
+_FIT_MARGIN = 1.03
+_MIN_PLOT_SPAN = 1.0
+
+
 class _Clip(NamedTuple):
-    """One queued entry: ``frames`` is ``(T, h, w, C)``; ``step`` is the pixel stride already applied."""
+    """One queued entry.
+
+    ``frames`` is ``(T, H, W, C)``. ``step`` is the pixel stride already
+    applied, so axis coordinates stay in the original image.
+    """
 
     frames: ndarray[Any, Any]
     step: int
 
 
-def _dtype_range(dtype: dtype) -> tuple[float, float]:
-    """Default display range of a dtype: integers 0..max, floats and bool 0..1."""
-    if dtype.kind in "iu":
-        return 0.0, float(iinfo(dtype).max)
+def _dtype_range(value_dtype: np_dtype[Any]) -> tuple[float, float]:
+    """Default display range: integers 0..max, floats and bool 0..1.
+
+    Parameters
+    ----------
+    value_dtype : dtype
+        NumPy dtype of one frame.
+    """
+    if value_dtype.kind in "iu":
+        return 0.0, float(iinfo(value_dtype).max)
     return 0.0, 1.0
 
 
-def _to_texture(frame: ndarray[Any, Any], rgb: ndarray[Any, Any], lo: float, hi: float) -> None:
-    """Write ``frame`` (h, w, 1|3, any numeric dtype) into ``rgb`` (h, w, 3 float32 view), scaled
-    from ``[lo, hi]`` to ``[0, 1]``. In place, no temporaries the size of the frame."""
-    copyto(rgb, frame, casting="unsafe")  # (h, w, 1) broadcasts over the three channels
-    if lo != 0.0:
-        rgb -= lo
-    rgb *= 1.0 / (hi - lo) if hi > lo else 0.0
+def _to_texture(
+    frame: ndarray[Any, Any],
+    rgb: ndarray[Any, Any],
+    low: float,
+    high: float,
+) -> None:
+    """Scale ``frame`` into ``rgb`` as float32 in ``[0, 1]``.
+
+    Parameters
+    ----------
+    frame : ndarray
+        ``(H, W, 1)`` or ``(H, W, 3)``. Non-finite float pixels become black.
+    rgb : ndarray
+        ``(H, W, 3)`` view. The write is in place.
+    low : float
+        Value mapped to black.
+    high : float
+        Value mapped to white.
+    """
+    copyto(rgb, frame, casting="unsafe")
+    if low != 0.0:
+        rgb -= low
+    rgb *= 1.0 / (high - low) if high > low else 0.0
     if frame.dtype.kind == "f":
-        nan_to_num(rgb, copy=False, nan=0.0)  # NaN pixels -> black
+        nan_to_num(rgb, copy=False, nan=0.0)
     clip(rgb, 0.0, 1.0, out=rgb)
 
 
-class _Panel:
-    """One video panel: its texture, view state and title. Render thread only.
+def _relax_range(
+    current: tuple[float, float] | None,
+    low: float,
+    high: float,
+) -> tuple[float, float]:
+    """Widen at once when the frame exceeds the range, otherwise ease toward it."""
+    if current is None:
+        return (low, high)
+    previous_low, previous_high = current
+    if low >= previous_low:
+        low = previous_low + _RANGE_RELAX * (low - previous_low)
+    if high <= previous_high:
+        high = previous_high + _RANGE_RELAX * (high - previous_high)
+    return (low, high)
 
-    Settings (fps, value_range, show_axes, ...) are read from the owning ``Visualizer``.
-    """
 
-    def __init__(self, name: str, parent: Any, registry: Any, cfg: "Visualizer"):
-        self.name, self.cfg, self._registry = name, cfg, registry
-        self.static = not cfg.interactive
-        self._pending: deque[tuple[ndarray[Any, Any], int]] = deque(
-            maxlen=1 if cfg.fps is None else cfg.backlog
+def _as_video(name: str, image: ndarray[Any, Any]) -> ndarray[Any, Any]:
+    """Reshape ``(H, W)``, ``(H, W, C)``, ``(T, H, W)`` or ``(T, H, W, C)``."""
+    if image.ndim == _IMAGE_NDIM:
+        return image[None, :, :, None]
+    if image.ndim == _STACK_NDIM:
+        if image.shape[-1] in _CHANNELS:
+            return image[None]
+        return image[..., None]
+    if image.ndim != _VIDEO_NDIM:
+        raise ValueError(
+            f"{name!r}: expected (H, W), (H, W, C), (T, H, W) or (T, H, W, C), "
+            f"got shape {image.shape}"
         )
-        self._idle = True  # nothing was waiting at the previous update (restarts the paced clock)
-        self._next_t = 0.0  # paced mode: when the next frame is due
+    return image
 
-        self._geom: tuple[int, int, int] | None = None  # (h, w, step) of the current texture
-        self._buf: ndarray[Any, Any] | None = None  # flat float32 RGBA, owned by the texture
-        self._rgb: ndarray[Any, Any] | None = None  # (h, w, 3) view into _buf
+
+def _copy_strided(
+    image: ndarray[Any, Any],
+    height: int,
+    width: int,
+    max_pixels: int,
+) -> _Clip:
+    """Copy ``image``, striding it so the frame stays within ``max_pixels``."""
+    step = max(1, ceil(sqrt((height * width) / max_pixels)))
+    if image.dtype.kind == "f" and image.dtype.itemsize > _FLOAT32_BYTES:
+        out_dtype = "float32"
+    else:
+        out_dtype = image.dtype
+    copied = array(image[:, ::step, ::step, :], dtype=out_dtype, order="C")
+    if copied.dtype.kind == "f":
+        missing = ~isfinite(copied)
+        if missing.any():
+            copied[missing] = nan
+    return _Clip(copied, step)
+
+
+class _Panel:
+    """One video panel: its texture, view, and title. Render process only."""
+
+    def __init__(self, name: str, parent: Any, registry: Any, cfg: "Viewer") -> None:
+        self.name = name
+        self.cfg = cfg
+        self._registry = registry
+        self.static = not cfg.interactive
+        limit = 1 if cfg.fps is None else cfg.backlog
+        self._pending: deque[tuple[ndarray[Any, Any], int]] = deque(maxlen=limit)
+        self._idle = True
+        self._next_t = 0.0
+        self._geom: tuple[int, int, int] | None = None
+        self._buf: ndarray[Any, Any] | None = None
+        self._rgb: ndarray[Any, Any] | None = None
         self._texture: Any = None
         self._series: Any = None
-        self._range: tuple[float, float] | None = None  # tracked range for value_range="auto"
-
-        # View state: an axis is LOCKED for a few frames to apply limits, then released so the
-        # user can zoom/pan it.
+        self._range: tuple[float, float] | None = None
         self._need_fit = True
         self._release = 0
         self._last_size: tuple[float, float] = (0.0, 0.0)
-
         self._label = name
         self._count = 0
         self._fps = 0.0
@@ -156,25 +217,37 @@ class _Panel:
             "no_tick_marks": not cfg.show_axes,
         }
         self._x_axis = add_plot_axis(mvXAxis, parent=self.plot, **decor)
-        # inverted: y = row index, so axis coordinates match array indices (row 0 on top)
         self._y_axis = add_plot_axis(mvYAxis, parent=self.plot, invert=True, **decor)
 
-    # ---------------------------------------------------------------- per frame
-
     def feed(self, clip: _Clip) -> None:
-        """Queue the frames of one packet (render thread). Live mode keeps only the newest."""
+        """Queue frames from one packet. Live mode keeps only the newest.
+
+        Parameters
+        ----------
+        clip : _Clip
+            Frames already checked by ``add_data``, plus the stride used
+            when the image was larger than ``max_pixels``.
+        """
         frames = clip.frames[-1:] if self.cfg.fps is None else clip.frames
         for frame in frames:
-            self._pending.append((frame, clip.step))  # bounded deque: oldest falls off
+            self._pending.append((frame, clip.step))
 
     def catch_up(self) -> None:
-        """After a pause: forget the backlog, keep only the newest frame."""
+        """After a pause, drop the backlog and keep the newest frame."""
         while len(self._pending) > 1:
             self._pending.popleft()
         self._idle = True
 
     def update(self, now: float) -> None:
-        """Upload the frame that is due (live: the newest; paced: the last one whose time came)."""
+        """Upload the frame that is due.
+
+        Parameters
+        ----------
+        now : float
+            Shared frame clock, in seconds. Live mode shows the newest
+            frame. Paced mode shows the last frame whose deadline has
+            passed, and restarts the clock after a gap.
+        """
         if not self._pending:
             self._idle = True
             return
@@ -182,78 +255,98 @@ class _Panel:
         if fps is None:
             item = self._pending.pop()
             self._pending.clear()
-        else:
-            if self._idle:  # first frame, or the producer ran dry: restart the clock
-                self._next_t, self._idle = now, False
-            item = None
-            while self._pending and self._next_t <= now:
-                item = self._pending.popleft()
-                self._next_t += 1.0 / fps
-            if item is None:
-                return
-        self._show(*item)
+            self._show(*item)
+            return
+        if self._idle:
+            self._next_t = now
+            self._idle = False
+        due: tuple[ndarray[Any, Any], int] | None = None
+        while self._pending and self._next_t <= now:
+            due = self._pending.popleft()
+            self._next_t += 1.0 / fps
+        if due is None:
+            return
+        self._show(*due)
 
     def tick(self, now: float) -> None:
-        """Every frame: title/stats, (re)fit the view once laid out, release locked axes."""
+        """Update the title, fit the view once it has a size, and release locked axes."""
         self._update_label(now)
         size = get_item_rect_size(self.plot)
-        size = (float(size[0]), float(size[1]))
-        if self.static and size != self._last_size:
-            self._need_fit = True  # no user zoom in static mode: just refit on resize
-        self._last_size = size
-        if self._need_fit and self._geom is not None and size[0] > 1 and size[1] > 1:
-            self._apply_fit(size)
+        width, height = float(size[0]), float(size[1])
+        if self.static and (width, height) != self._last_size:
+            self._need_fit = True
+        self._last_size = (width, height)
+        if self._need_fit and self._geom is not None and width > 1 and height > 1:
+            self._apply_fit((width, height))
         if self._release > 0:
             self._release -= 1
             if self._release == 0:
                 set_axis_limits_auto(self._x_axis)
                 set_axis_limits_auto(self._y_axis)
 
-    # ------------------------------------------------------------------ view
-
     def reset_view(self) -> None:
-        """Back to the whole frame (aspect preserved), applied on the next tick."""
+        """Show the whole frame again, applied on the next tick."""
         self._need_fit = True
 
     def _apply_fit(self, size: tuple[float, float]) -> None:
-        """Lock both axes to the largest view that shows the whole frame at square pixels."""
-        h, w, step = self._geom  # type: ignore[misc]
-        full_w, full_h = float(w * step), float(h * step)
-        # Inner plot area, estimated from the item rect (title row, borders and tick labels
-        # eat some of it); ImPlot's equal-aspect constraint corrects the remaining error.
-        pw = max(size[0] - (62.0 if self.cfg.show_axes else 14.0), 1.0)
-        ph = max(size[1] - (56.0 if self.cfg.show_axes else 40.0), 1.0)
-        units_per_px = 1.03 * max(full_w / pw, full_h / ph)  # 3% margin against the estimate
-        span_x, span_y = pw * units_per_px, ph * units_per_px
+        """Lock both axes to the largest view that shows the whole frame.
+
+        The inner plot area is estimated from the item rectangle. ImPlot's
+        equal-aspect constraint absorbs the remaining error, and a small
+        margin keeps the frame off the border of that estimate.
+        """
+        geom = self._geom
+        if geom is None:
+            return
+        frame_h, frame_w, step = geom
+        full_w = float(frame_w * step)
+        full_h = float(frame_h * step)
+        chrome_x = _AXIS_CHROME_X if self.cfg.show_axes else _BARE_CHROME_X
+        chrome_y = _AXIS_CHROME_Y if self.cfg.show_axes else _BARE_CHROME_Y
+        plot_w = max(size[0] - chrome_x, _MIN_PLOT_SPAN)
+        plot_h = max(size[1] - chrome_y, _MIN_PLOT_SPAN)
+        units_per_px = _FIT_MARGIN * max(full_w / plot_w, full_h / plot_h)
+        span_x = plot_w * units_per_px
+        span_y = plot_h * units_per_px
         set_axis_limits(self._x_axis, (full_w - span_x) / 2, (full_w + span_x) / 2)
         set_axis_limits(self._y_axis, (full_h - span_y) / 2, (full_h + span_y) / 2)
         self._release = 0 if self.static else _LOCK_FRAMES
         self._need_fit = False
 
-    # ----------------------------------------------------------------- widgets
-
     def _show(self, frame: ndarray[Any, Any], step: int) -> None:
-        if frame.shape[2] == 4:
-            frame = frame[..., :3]  # alpha ignored
-        h, w, _ = frame.shape
-        if self._geom != (h, w, step):
-            self._rebuild(h, w, step)
-        lo, hi = self._value_range(frame)
-        _to_texture(frame, self._rgb, lo, hi)  # type: ignore[arg-type]
-        set_value(self._texture, self._buf)
+        if frame.shape[2] == _RGBA_PLANES:
+            frame = frame[..., :3]
+        height, width, _channels = frame.shape
+        if self._geom != (height, width, step):
+            self._rebuild(height, width, step)
+        low, high = self._value_range(frame)
+        rgb = self._rgb
+        texture = self._texture
+        buf = self._buf
+        if rgb is None or texture is None or buf is None:
+            raise RuntimeError("Viewer panel has no texture")
+        _to_texture(frame, rgb, low, high)
+        set_value(texture, buf)
         self._count += 1
 
-    def _rebuild(self, h: int, w: int, step: int) -> None:
-        """(Re)create the texture + image series for a new frame size."""
+    def _rebuild(self, height: int, width: int, step: int) -> None:
+        """Replace the texture and image series when the frame size changes."""
         old_series, old_texture = self._series, self._texture
-        self._geom = (h, w, step)
-        self._buf = ones(h * w * 4, dtype="float32")  # alpha channel stays 1
-        self._rgb = self._buf.reshape(h, w, 4)[..., :3]
+        self._geom = (height, width, step)
+        self._buf = ones(height * width * _RGBA_PLANES, dtype="float32")
+        self._rgb = self._buf.reshape(height, width, _RGBA_PLANES)[..., :3]
         self._texture = add_raw_texture(
-            w, h, self._buf, format=mvFormat_Float_rgba, parent=self._registry
+            width,
+            height,
+            self._buf,
+            format=mvFormat_Float_rgba,
+            parent=self._registry,
         )
         self._series = add_image_series(
-            self._texture, (0.0, 0.0), (float(w * step), float(h * step)), parent=self._y_axis
+            self._texture,
+            (0.0, 0.0),
+            (float(width * step), float(height * step)),
+            parent=self._y_axis,
         )
         if old_series is not None:
             delete_item(old_series)
@@ -262,310 +355,134 @@ class _Panel:
         self.reset_view()
 
     def _value_range(self, frame: ndarray[Any, Any]) -> tuple[float, float]:
-        vr = self.cfg.value_range
-        if vr is None:
+        chosen = self.cfg.value_range
+        if chosen is None:
             return _dtype_range(frame.dtype)
-        if not isinstance(vr, str):
-            return vr
-        lo = float(fmin.reduce(frame, axis=None))  # NaN-ignoring
-        hi = float(fmax.reduce(frame, axis=None))
-        if not (isfinite(lo) and isfinite(hi)):
-            return self._range or (0.0, 1.0)  # all-NaN frame
-        if self._range is None:
-            self._range = (lo, hi)
-        else:  # widen at once, relax slowly
-            r_lo, r_hi = self._range
-            r_lo = lo if lo < r_lo else r_lo + 0.05 * (lo - r_lo)
-            r_hi = hi if hi > r_hi else r_hi + 0.05 * (hi - r_hi)
-            self._range = (r_lo, r_hi)
+        if isinstance(chosen, tuple):
+            low, high = chosen
+            return (float(low), float(high))
+        low = float(fmin.reduce(frame, axis=None))
+        high = float(fmax.reduce(frame, axis=None))
+        if not (isfinite(low) and isfinite(high)):
+            return self._range or (0.0, 1.0)
+        self._range = _relax_range(self._range, low, high)
         return self._range
 
     def _update_label(self, now: float) -> None:
-        """Title: ``name  WxH  xx.x fps`` (the rate is measured over the last ~0.5 s)."""
+        """Title text is ``name  WxH  xx.x fps``, measured over about half a second."""
         if now - self._t0 >= _STATS_PERIOD:
             self._fps = self._count / (now - self._t0)
-            self._count, self._t0 = 0, now
+            self._count = 0
+            self._t0 = now
         text = self.name
         if self.cfg.show_stats and self._geom is not None:
-            h, w, step = self._geom
-            text = f"{self.name}  {w * step}x{h * step}  {self._fps:.1f} fps"
+            height, width, step = self._geom
+            text = f"{self.name}  {width * step}x{height * step}  {self._fps:.1f} fps"
         if text != self._label:
             self._label = text
             configure_item(self.plot, label=text)
 
 
-class Viewer(BaseClass):
-    title: str = Field(default="Visualizer")
+class Viewer(BaseVisualizer[dict[str, _Clip]]):
+    """Live frames, one panel per name in the ``add_data`` mapping.
+
+    ``fps is None`` always shows the newest frame. Setting ``fps`` plays
+    queued frames at that rate, dropping the oldest when ``backlog`` is
+    full. ``link_axes`` defaults to True and links x and y across panels.
+    ``legend`` is part of the shared window settings and is unused,
+    because a panel is a single image.
+    """
+
+    title: str = Field(default="Viewer")
+
     fps: float | None = Field(
         default=None,
         gt=0,
-        description="None: live, always show the newest frame. Else: paced playback at this rate.",
+        description="None shows the newest frame. A number plays frames at that rate.",
     )
     backlog: int = Field(
-        default=300, ge=1, description="Frames buffered per panel in paced mode (oldest dropped)"
+        default=300,
+        ge=1,
+        description="Frames buffered per panel in paced mode. The oldest is dropped.",
     )
     value_range: tuple[float, float] | Literal["auto"] | None = Field(
         default=None,
-        description="Intensity mapped to black..white. None = by dtype, (lo, hi) = fixed, "
-        '"auto" = adaptive contrast stretch.',
+        description=(
+            "Intensity mapped to black..white. None uses the dtype, "
+            "(lo, hi) is fixed, and 'auto' stretches contrast."
+        ),
     )
     max_pixels: int = Field(
         default=2_500_000,
         ge=64,
-        description="Frames with more pixels are strided down by an integer factor",
+        description="Larger frames are strided down by an integer factor",
     )
-    max_panels: int = Field(default=64, gt=0, description="Safety cap on panel count")
-    columns: int | None = Field(
-        default=None, ge=1, description="Panels per row. None = roughly square grid."
-    )
-    link_axes: bool = Field(
-        default=False, description="Link zoom/pan across panels (same-sized frames)"
-    )
-    show_axes: bool = Field(default=True, description="Pixel-coordinate ticks on every panel")
-    show_stats: bool = Field(default=True, description="Frame size and display rate in the title")
-    interactive: bool = Field(
-        default=True, description="Mouse zoom/pan/reset and keyboard shortcuts (Space, R)"
-    )
-    size: Literal["auto"] | tuple[int, int] = Field(default="auto")
-    theme: Literal["auto", "dark", "white"] = Field(default="auto")
     queue_size: int = Field(
-        default=32, gt=0, description="Packets in the internal queue (oldest dropped when full)"
+        default=32,
+        gt=0,
+        description="Packets in the internal queue. The oldest is dropped when full.",
     )
 
-    _size: tuple[int, int] = PrivateAttr(default=(1280, 720))
-    _dark: bool = PrivateAttr(default=True)
-    _window: Any = PrivateAttr(default=None)
-    _placeholder: Any = PrivateAttr(default=None)
-    _subplots: Any = PrivateAttr(default=None)
     _registry: Any = PrivateAttr(default=None)
-    _panels: dict[str, _Panel] = PrivateAttr(default_factory=dict)
-    _rejected: set[str] = PrivateAttr(default_factory=set)
-
-    _viewer_queue: Queue[tuple[int, dict[str, _Clip]]] | None = PrivateAttr(default=None)
-    _viewer_process: SpawnProcess | None = PrivateAttr(default=None)
-    _ready: TypeEvent = PrivateAttr(default_factory=Event)
-    _stop: TypeEvent = PrivateAttr(default_factory=Event)
-    _error: BaseException | None = PrivateAttr(default=None)
-    _started: bool = PrivateAttr(default=False)
-    _active: bool = PrivateAttr(default=False)
-    _paused: bool = PrivateAttr(default=False)
-    _title_paused: bool = PrivateAttr(default=False)
-    _reset_requested: TypeEvent = PrivateAttr(default_factory=Event)
-    _keys: dict[str, bool] = PrivateAttr(default_factory=dict)
-    _frame_errors: int = PrivateAttr(default=0)
-    _dropped: int = PrivateAttr(default=0)
-    _last_drop_log: float = PrivateAttr(default=0.0)
 
     @field_validator("value_range")
     @classmethod
-    def _check_value_range(cls, v: tuple[float, float]) -> tuple[float, float]:
-        if isinstance(v, tuple) and not v[0] < v[1]:
+    def _check_value_range(
+        cls,
+        value: tuple[float, float] | Literal["auto"] | None,
+    ) -> tuple[float, float] | Literal["auto"] | None:
+        """Reject a fixed range that does not run from low to high."""
+        if isinstance(value, tuple) and not value[0] < value[1]:
             raise ValueError("value_range must be (lo, hi) with lo < hi")
-        return v
+        return value
 
-    def model_post_init(self, context) -> None:
-        if self.size == "auto":
-            try:
-                monitors = get_monitors()
-                monitor = next(
-                    (m for m in monitors if getattr(m, "is_primary", False)), monitors[0]
-                )
-                self._size = (int(monitor.width * 0.9), int(monitor.height * 0.9))
-            except (ScreenInfoError, IndexError):
-                pass  # keep the 1280x720 fallback
-        else:
-            self._size = self.size
-
-        self._dark = self.theme == "dark" or (self.theme == "auto" and bool(isDark()))
-        self._viewer_queue = Queue(maxsize=self.queue_size)
-
-    # -------------------------------------------------------------- public API
-
-    @property
-    def is_open(self) -> bool:
-        """True from open()/run() until the window closes or ``close()`` is called."""
-        return self._active and not self._stop.is_set()
-
-    def open(self, timeout: float = 15.0) -> None:
-        """Run the render loop in a background thread; waits for the window."""
-        if self.is_open:
-            return
-
-        self._reset()
-
-        ctx = get_context("spawn")
-        self._viewer_queue = ctx.Queue(maxsize=self.queue_size)
-
-        self._viewer_process = ctx.Process(
-            target=_viewer_process,
-            args=(self.model_dump(), self._viewer_queue, self._stop),
-            daemon=False,
-        )
-
-        self._viewer_process.start()
-
-    def close(self) -> None:
-        """Ask the render loop to exit (it ends within one frame) and wait for it."""
-        self._stop.set()
-        if self._viewer_process:
-            self._viewer_process.join(5)
-            if self._viewer_process.is_alive():
-                LOGGER.warning("Render thread still running after 5s")
-            else:
-                self._viewer_process = None
-
-    def reset_view(self) -> None:
-        """Reset zoom/pan of every panel on the next frame. Thread-safe."""
-        self._reset_requested.set()
-
-    def add_data(self, data: dict[str, ndarray[Any, Any]]) -> bool:
-        """Queue new frames (thread-safe, non-blocking). See the module docstring.
-
-        Returns False (without raising) once the window has been closed, so a producer
-        loop can simply stop; raises only for bad input or if never started.
-        """
-        if not self._started:
-            raise RuntimeError(f"{type(self).__name__} needs to be opened first")
-
+    def _prepare_packet(self, data: dict[str, ndarray[Any, Any]]) -> dict[str, _Clip] | None:
+        """Normalize arrays in the caller so a bad shape raises there."""
         packet: dict[str, _Clip] = {}
-        for name, arr in data.items():
-            clip = self._normalize(name, arr)
+        for name, values in data.items():
+            clip = self._normalize(name, values)
             if clip is not None:
                 packet[name] = clip
-
-        if self._stop.is_set():
-            return False
-
         if not packet:
-            return True
-
-        if not self._viewer_queue:
-            return False
-
-        if self._viewer_queue.full():
-            self._viewer_queue.get_nowait()
-            self._viewer_queue.put_nowait((monotonic_ns(), packet))
-
-            self._dropped += 1
-            now = monotonic_ns()
-            if now - self._last_drop_log > 1.0:
-                LOGGER.warning("Oscilloscope queue full - dropped %d packet(s)", self._dropped)
-                self._last_drop_log = now
-        else:
-            self._viewer_queue.put_nowait((monotonic_ns(), packet))
-
-        return True
-
-    # ------------------------------------------------------------ input parsing
-
-    def _normalize(self, name: str, arr: Any) -> _Clip | None:
-        """-> ``_Clip`` with frames as a C-contiguous ``(T, h, w, C)`` array. Always copies."""
-        a = asarray(arr)
-        if a.ndim == 2:  # (H, W)
-            a = a[None, :, :, None]
-        elif a.ndim == 3:  # (H, W, C) if the last axis looks like channels, else (T, H, W)
-            a = a[None] if a.shape[-1] in _CHANNELS else a[..., None]
-        elif a.ndim != 4:
-            raise ValueError(
-                f"{name!r}: expected (H, W), (H, W, C), (T, H, W) or (T, H, W, C), "
-                f"got shape {a.shape}"
-            )
-        t, h, w, c = a.shape
-        if c not in _CHANNELS:
-            raise ValueError(f"{name!r}: channel axis must have 1, 3 or 4 entries, got {c}")
-        if a.dtype.kind not in "biuf":
-            raise ValueError(f"{name!r}: unsupported dtype {a.dtype} (need bool, int or float)")
-        if t == 0 or h == 0 or w == 0:
             return None
+        return packet
 
-        step = max(1, ceil(sqrt(h * w / self.max_pixels)))
-        dtype = "float32" if a.dtype.kind == "f" and a.dtype.itemsize > 4 else a.dtype
-        a = array(a[:, ::step, ::step, :], dtype=dtype, order="C")  # the one copy
-        if a.dtype.kind == "f":
-            bad = ~isfinite(a)
-            if bad.any():
-                a[bad] = nan  # inf -> NaN, drawn black
-        return _Clip(a, step)
+    def _normalize(self, name: str, values: Any) -> _Clip | None:
+        """Return frames as a C-contiguous ``(T, H, W, C)`` array. Always copies."""
+        image = _as_video(name, asarray(values))
+        count, height, width, channels = image.shape
+        if channels not in _CHANNELS:
+            raise ValueError(f"{name!r}: channel axis must have 1, 3 or 4 entries, got {channels}")
+        if image.dtype.kind not in "biuf":
+            raise ValueError(f"{name!r}: unsupported dtype {image.dtype}")
+        if count == 0 or height == 0 or width == 0:
+            return None
+        return _copy_strided(image, height, width, self.max_pixels)
 
-    # ---------------------------------------------------------------- UI building
-
-    def _reset(self) -> None:
-        self._stop.clear()
-        self._ready.clear()
-        self._started = True
-        self._active = True
-        self._error = None
-        self._frame_errors = 0
-        self._paused = False
-        self._title_paused = False
-        self._reset_requested.clear()
-        self._keys = {}
-        self._rejected.clear()
-
-        if not self._viewer_queue:
-            return
-
-        while True:
-            if self._viewer_queue.empty():
-                break
-            self._viewer_queue.get_nowait()
-
-    def _build_ui(self) -> None:
-        bind_theme(_global_theme(self._dark))
+    def _create_extras(self) -> None:
         self._registry = add_texture_registry()
-        self._window = add_window(
-            no_title_bar=True, no_scrollbar=True, no_move=True, no_resize=True, no_collapse=True
-        )
-        self._placeholder = add_text("Waiting for data...", parent=self._window, indent=12)
+
+    def _release_widgets(self) -> None:
+        super()._release_widgets()
+        self._registry = None
 
     def _add_panel(self, name: str) -> bool:
-        if len(self._panels) >= self.max_panels:
-            if name not in self._rejected:
-                self._rejected.add(name)
-                LOGGER.warning(
-                    "Maximum number of panels (%d) reached; ignoring %r", self.max_panels, name
-                )
+        if not self._reserve_panel(name):
             return False
-
-        n = len(self._panels) + 1
-        cols = min(self.columns or ceil(sqrt(n)), n)
-        rows = ceil(n / cols)
-        if self._subplots is None:
-            if self._placeholder is not None:
-                delete_item(self._placeholder)
-                self._placeholder = None
-            self._subplots = add_subplots(
-                rows,
-                cols,
-                parent=self._window,
-                width=-1,
-                height=-1,
-                link_all_x=self.link_axes,
-                link_all_y=self.link_axes,
-            )
-        else:
-            configure_item(self._subplots, rows=rows, columns=cols)  # equal cell sizes
-
-        self._panels[name] = _Panel(name, self._subplots, self._registry, self)
+        subplots = self._ensure_subplots(
+            len(self._panels) + 1,
+            link_x=self.link_axes,
+            link_y=self.link_axes,
+        )
+        self._panels[name] = _Panel(name, subplots, self._registry, self)
         return True
 
-    # -------------------------------------------------------------- frame logic
-
     def _drain_queue(self) -> dict[str, list[_Clip]]:
-        if not self._viewer_queue:
-            raise RuntimeError("No queue has been assinged")
-
-        out: dict[str, list[_Clip]] = {}
-        while True:
-            if self._viewer_queue.empty():
-                break
-
-            ts, packet = self._viewer_queue.get_nowait()
-
-            for key, clip in packet.items():
-                out.setdefault(key, []).append(clip)
-
-        return out
+        grouped: dict[str, list[_Clip]] = {}
+        for packet in self._iter_ready_packets():
+            for key, entry in packet.items():
+                grouped.setdefault(key, []).append(entry)
+        return grouped
 
     def _ensure_panels(self, data: dict[str, list[_Clip]]) -> None:
         for key in data:
@@ -575,116 +492,11 @@ class Viewer(BaseClass):
     def _ingest(self, data: dict[str, list[_Clip]]) -> None:
         for key, clips in data.items():
             panel = self._panels.get(key)
-            if panel is not None:
-                for clip in clips:
-                    panel.feed(clip)
+            if isinstance(panel, _Panel):
+                for entry in clips:
+                    panel.feed(entry)
 
-    def _handle_input(self) -> None:
-        """Keyboard/mouse shortcuts, polled once per frame (render thread)."""
-        reset = self._reset_requested.is_set()
-
-        if self.interactive:
-            down = {
-                "pause": is_key_down(mvKey_Spacebar),
-                "reset": is_key_down(mvKey_R),
-            }
-            pressed = {
-                k: v and not self._keys.get(k, False) for k, v in down.items()
-            }  # rising edge
-            self._keys = down
-            if pressed["pause"]:
-                self._paused = not self._paused
-            reset = reset or pressed["reset"]
-            if is_mouse_button_double_clicked(mvMouseButton_Left):
-                reset = reset or any(is_item_hovered(p.plot) for p in self._panels.values())
-
-        if reset:
-            self._reset_requested.clear()
-            for panel in self._panels.values():
-                panel.reset_view()
-
-        if self._paused != self._title_paused:
-            self._title_paused = self._paused
-            set_viewport_title(f"{self.title} [paused]" if self._paused else self.title)
-            if not self._paused:  # resumed: jump to the newest frame
-                for panel in self._panels.values():
-                    panel.catch_up()
-
-    def _frame(self) -> None:
-        """One iteration of the render loop (render thread only)."""
-        try:
-            self._handle_input()
-
-            data = self._drain_queue()
-            if data:
-                self._ensure_panels(data)
-                self._ingest(data)  # keeps collecting while paused
-
-            now = monotonic()
-            for panel in self._panels.values():
-                panel.tick(now)
-
-                if not self._paused:
-                    panel.update(now)
-
-            self._frame_errors = 0
-        except Exception:
-            LOGGER.exception("Visualizer frame failed")
-            self._frame_errors += 1
-            if self._frame_errors >= _MAX_CONSECUTIVE_FRAME_ERRORS:
-                LOGGER.error("Too many consecutive frame errors; stopping")
-                self._stop.set()
-
-    def _run(self) -> None:
-        context_created = False
-        try:
-            create_context()
-            context_created = True
-
-            self._build_ui()
-
-            create_viewport(
-                title=self.title,
-                width=self._size[0],
-                height=self._size[1],
-                clear_color=BG_DARK if self._dark else BG_WHITE,
-            )
-            setup_dearpygui()
-            show_viewport()
-            set_primary_window(self._window, True)
-            self._ready.set()
-
-            while is_dearpygui_running() and not self._stop.is_set():
-                self._frame()
-                render_dearpygui_frame()
-        except Exception as exc:
-            self._error = exc
-            LOGGER.exception(exc)
-        finally:
-            self._stop.set()  # is_open turns False immediately; add_data starts returning False
-            self._active = False
-            self._panels.clear()
-            self._subplots = self._window = self._placeholder = self._registry = None
-            if context_created:
-                try:
-                    destroy_context()
-                except Exception:
-                    LOGGER.exception("destroy_context() failed")
-            self._ready.set()  # never leave open() waiting
-
-
-def _viewer_process(
-    config: dict[str, Any],
-    queue: Queue[tuple[int, dict[str, _Clip]]],
-    stop_event: TypeEvent,
-) -> None:
-    view = Viewer(**config)
-    view._viewer_queue = queue
-    view._stop = stop_event
-
-    try:
-        view._run()
-    except Exception as e:
-        LOGGER.exception(e)
-    finally:
-        pass
+    def _on_resume(self) -> None:
+        for panel in self._panels.values():
+            if isinstance(panel, _Panel):
+                panel.catch_up()
