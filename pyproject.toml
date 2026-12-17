@@ -29,7 +29,7 @@ dependencies = [
   "pydantic-settings<=2.16.4",
   "python-dotenv<=1.2.4",
   "rich<=15.0.0",
-  "deprecated<=3.0.0",
+  "deprecated<=3.0.1",
   "prompt-toolkit<=3.0.53",
 
 ]
@@ -65,7 +65,7 @@ seq = [
   "flirpy<=0.6.2",
   "zstandard<=0.26.0",
   "pandas<=3.1.2",
-  "pillow<=12.3.0",
+  "pillow<=13.0.0",
   "h5py<=3.16.0",
 ]
 # Hardware
@@ -124,7 +124,7 @@ all = ["poulet_py[converters, hardware, io, stimuli, tools, utils]"]
 docs = [
   "sphinx<=9.1.1",
   "pydata-sphinx-theme<=0.25.0",
-  "sphinx-autodoc-typehints<=3.13.10",
+  "sphinx-autodoc-typehints<=3.17.10",
   "ipython<=9.19.1",
   "myst_parser<=5.2.0",
 ]
