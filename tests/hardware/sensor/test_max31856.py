@@ -326,7 +326,6 @@ def test_source_accepts_historical_settings() -> None:
         thermocouple_type=ThermocoupleType.T,
         baud_rate=250_000,
         averaging=8,
-        acquisition_type=AcquisitionType.FINITE,
         buffer_size=3,
         temperature_thresholds=(-1.0, 30.0),
     )
@@ -335,7 +334,7 @@ def test_source_accepts_historical_settings() -> None:
     assert device.thermocouple_type is ThermocoupleType.T
     assert device.baud_rate == 250_000
     assert device.averaging == 8
-    assert device.acquisition_type is AcquisitionType.FINITE
+    assert device.acquisition_type is AcquisitionType.CONTINUOUS
     assert device.buffer_size == 3
     assert source.buffer_size == 3
     assert device.temperature_thresholds == (-1.0, 30.0)
@@ -343,6 +342,14 @@ def test_source_accepts_historical_settings() -> None:
     with pytest.raises(ValueError, match="baud_rate"):
         Max31856Source(name="tc", device=built, baud_rate=10)
     assert built.baud_rate == 111
+
+
+def test_source_rejects_noncontinuous_modes() -> None:
+    for mode in (AcquisitionType.FINITE, AcquisitionType.NONE):
+        with pytest.raises(ValueError, match="requires continuous acquisition"):
+            Max31856Source(name="tc", acquisition_type=mode)
+        with pytest.raises(ValueError, match="requires continuous acquisition"):
+            Max31856Source(name="tc", device=MAX31856(acquisition_type=mode))
 
 
 def test_existing_import_paths() -> None:
@@ -467,7 +474,7 @@ def test_voltage_modes_are_rejected_for_temperature_reads() -> None:
 
 
 def test_source_dtype_is_the_flat_session_row() -> None:
-    device, _fake = _bus(acquisition_type=AcquisitionType.FINITE, buffer_size=4)
+    device, _fake = _bus(buffer_size=4)
     source = Max31856Source(name="max31856", device=device, buffer_size=4)
     source.open()
     try:
@@ -514,7 +521,6 @@ def test_source_forwards_a_borrowed_spi_bus() -> None:
     source = Max31856Source(
         name="tc",
         spi=fake,
-        acquisition_type=AcquisitionType.FINITE,
         buffer_size=2,
     )
     amplifier = source.device

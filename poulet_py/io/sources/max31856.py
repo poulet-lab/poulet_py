@@ -63,7 +63,7 @@ class Max31856Source(HardwareSource):
     temperature_thresholds, reference_temperature_thresholds : optional
         Fault windows forwarded to the device.
     acquisition_type : optional
-        Forwarded to the device. The device default is continuous.
+        Must be continuous for a session source. Use MAX31856 directly for finite reads.
     """
 
     _device_rows: ndarray[Any, Any] = PrivateAttr()
@@ -100,6 +100,12 @@ class Max31856Source(HardwareSource):
             names = ", ".join(sorted(device_settings))
             raise ValueError(f"Max31856Source received device and amplifier settings: {names}")
         super().__init__(name=name, device=device, **settings)
+        self._require_continuous()
+
+    def _require_continuous(self) -> None:
+        """Require the acquisition mode supported by the flat session buffer."""
+        if self.device.acquisition_type is not AcquisitionType.CONTINUOUS:
+            raise ValueError("Max31856Source requires continuous acquisition.")
 
     def _get_sample_spec(self) -> SAMPLE_SPEC:
         """Return the flat session columns for one conversion."""
@@ -107,6 +113,7 @@ class Max31856Source(HardwareSource):
 
     def _open(self) -> None:
         """Open the amplifier and a scratch buffer for its nested ring."""
+        self._require_continuous()
         super()._open()
         spec = self.device._get_sample_spec()
         self._device_rows = zeros(
