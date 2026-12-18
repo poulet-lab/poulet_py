@@ -15,6 +15,7 @@ Submodules
    poulet_py.io.sources.common
    poulet_py.io.sources.counter
    poulet_py.io.sources.dcam
+   poulet_py.io.sources.drv2605l
    poulet_py.io.sources.ina228
    poulet_py.io.sources.max31856
    poulet_py.io.sources.nidaq

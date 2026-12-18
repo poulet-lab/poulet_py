@@ -12,6 +12,7 @@ Subpackages
 .. toctree::
    :maxdepth: 4
 
+   poulet_py.hardware.stimulator.drv2605
    poulet_py.hardware.stimulator.qst
 
 Submodules
