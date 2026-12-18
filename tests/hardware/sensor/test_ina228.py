@@ -1,6 +1,6 @@
 """INA228 on a fake I2C bus."""
 
-from threading import Lock
+from threading import Event, Lock, Thread
 from time import monotonic
 
 import pytest
@@ -383,6 +383,54 @@ def test_repeated_read_errors_stop_the_thread(bus: FakeI2C) -> None:
         assert source._buffer_idx > 0
     finally:
         source.close()
+
+
+def test_blocking_read_reports_capture_failure(
+    bus: FakeI2C, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = Event()
+    read_bus = Event()
+    original_wait = INA228._wait_for_samples
+    errors: list[RuntimeError] = []
+
+    def observe_wait(device: INA228, need: int, timeout: float | None) -> None:
+        waiting.set()
+        original_wait(device, need, timeout)
+
+    def wait_to_read(_device: INA228) -> None:
+        read_bus.wait()
+
+    monkeypatch.setattr(INA228, "_wait_for_samples", observe_wait)
+    monkeypatch.setattr(INA228, "_pace", wait_to_read)
+    device = INA228(i2c=bus, ftdi_latency_ms=None)
+
+    def read() -> None:
+        rows = zeros(device.buffer_size, dtype=device._buffer.dtype)
+        try:
+            device.read_many_sample(rows)
+        except RuntimeError as error:
+            errors.append(error)
+
+    reader = Thread(target=read, daemon=True)
+    with device:
+        try:
+            reader.start()
+            assert waiting.wait(2)
+            bus.fail_vbus = True
+        finally:
+            read_bus.set()
+        reader.join(timeout=2)
+        unblocked = not reader.is_alive()
+        capture_error = device.read_error
+        assert not device.is_capturing
+
+    with device._acquisition_condition:
+        device._acquisition_condition.notify_all()
+    reader.join(timeout=2)
+    assert unblocked
+    assert len(errors) == 1
+    assert "capture stopped" in str(errors[0])
+    assert errors[0].__cause__ is capture_error
 
 
 def test_shared_bus_survives_one_close(quiet_sleep: None) -> None:

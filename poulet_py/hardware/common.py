@@ -108,10 +108,12 @@ class BaseHardware(BaseClass, ABC):
         self._is_capturing = True
 
     def stop_capture(self) -> None:
-        if not self._is_capturing:
-            return
+        with self._acquisition_condition:
+            if not self._is_capturing:
+                return
 
-        self._is_capturing = False
+            self._is_capturing = False
+            self._acquisition_condition.notify_all()
         self._ensure_open()
         self._stop_capture()
 
@@ -166,10 +168,6 @@ class BaseHardware(BaseClass, ABC):
 
             with self._acquisition_condition:
                 self._wait_for_samples(need, timeout if timeout >= 0 else None)
-                self._acquisition_condition.wait_for(
-                    lambda: not self._is_open or self._buffer_idx - self._buffer_needle >= need,
-                    timeout=timeout if timeout >= 0 else None,
-                )
 
         with self._acquisition_condition:
             needle = max(self._buffer_needle, self._buffer_idx - self.buffer_size)
@@ -242,10 +240,13 @@ class BaseHardware(BaseClass, ABC):
 
     def _wait_for_samples(self, need: int, timeout: float | None) -> None:
         self._acquisition_condition.wait_for(
-            lambda: not self._is_open or self._buffer_idx - self._buffer_needle >= need,
+            lambda: not self._is_open
+            or not self._is_capturing
+            or self._buffer_idx - self._buffer_needle >= need,
             timeout,
         )
         self._ensure_open()
+        self._ensure_capturing()
 
     def _start_acquisition_thread(self) -> None:
         try:

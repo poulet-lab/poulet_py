@@ -279,6 +279,12 @@ class INA228(BaseHardware):
         """One float32 bus voltage, in volts, stored as ``data``."""
         return [("data", "float32")]
 
+    def _ensure_capturing(self) -> None:
+        """Report the terminal read error to callers waiting for samples."""
+        if self._read_error is not None:
+            raise RuntimeError(f"INA228 {self.name} capture stopped") from self._read_error
+        super()._ensure_capturing()
+
     def _start_capture(self) -> None:
         """Sampling uses the bus already opened in ``_open``."""
 
