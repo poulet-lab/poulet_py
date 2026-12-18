@@ -240,9 +240,11 @@ class BaseHardware(BaseClass, ABC):
 
     def _wait_for_samples(self, need: int, timeout: float | None) -> None:
         self._acquisition_condition.wait_for(
-            lambda: not self._is_open
-            or not self._is_capturing
-            or self._buffer_idx - self._buffer_needle >= need,
+            lambda: (
+                not self._is_open
+                or not self._is_capturing
+                or self._buffer_idx - self._buffer_needle >= need
+            ),
             timeout,
         )
         self._ensure_open()
