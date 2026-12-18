@@ -1,5 +1,5 @@
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from math import isnan
 from types import SimpleNamespace
 from typing import Any
@@ -34,6 +34,8 @@ from poulet_py.hardware.stimulator.drv2605.registers import (
 from poulet_py.io.sources.drv2605l import DRV2605Source
 from poulet_py.io.sources.hardware import HardwareSource
 from poulet_py.stimulus import DRV2605Stimulus, EmptyStimulus
+from poulet_py.stimulus.common import BaseStimulus
+from poulet_py.utils.experiment import Trial
 
 _RATED_CODE = 142
 _CLAMP_CODE = 228
@@ -308,7 +310,7 @@ def test_internal_bus_is_created_and_closed(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_commands_require_open(device: DRV2605) -> None:
     with pytest.raises(RuntimeError, match="not open"):
-        device.start_stimulus(DRV2605Stimulus(duration=50))
+        device.start_stimuli([DRV2605Stimulus(duration=50)])
 
 
 def test_register_conversions(device: DRV2605) -> None:
@@ -326,7 +328,7 @@ def test_register_conversions(device: DRV2605) -> None:
 def test_rtp_start_and_stop(opened: DRV2605, bus: FakeBus) -> None:
     opened.start_capture()
     stimulus = DRV2605Stimulus(mode="rtp", drive_voltage=2.0, duration=50)
-    opened.start_stimulus(stimulus, wait=True)
+    opened.start_stimuli([stimulus], wait=True)
     payloads = _payloads(bus)
     assert bytes((REG_RTP_INPUT, _RTP_2V)) in payloads
     assert bytes((REG_MODE, MODE_RTP)) in payloads
@@ -343,14 +345,14 @@ def test_rtp_start_and_stop(opened: DRV2605, bus: FakeBus) -> None:
 
 def test_other_stimulus_is_ignored(opened: DRV2605, bus: FakeBus) -> None:
     before = len(bus.writes)
-    opened.start_stimulus(EmptyStimulus(duration=20), wait=True)
+    opened.start_stimuli([EmptyStimulus(duration=20)], wait=True)
     assert len(bus.writes) == before
 
 
 def test_erm_waveform_requires_open_loop(opened: DRV2605) -> None:
     stimulus = DRV2605Stimulus(mode="play_waveform", duration=20, repeat_count=1)
     with pytest.raises(ValueError, match="open_loop"):
-        opened.start_stimulus(stimulus, wait=True)
+        opened.start_stimuli([stimulus], wait=True)
 
 
 def test_waveform_writes_library_and_go(bus: FakeBus) -> None:
@@ -364,7 +366,7 @@ def test_waveform_writes_library_and_go(bus: FakeBus) -> None:
             repeat_count=1,
             duration=20,
         )
-        device.start_stimulus(stimulus, wait=True)
+        device.start_stimuli([stimulus], wait=True)
         payloads = _payloads(bus)
         assert bytes((REG_LIBRARY, LIBRARY_ERM_A)) in payloads
         assert bytes((REG_WAVESEQ1, 16, 0, 0, 0, 0, 0, 0, 0)) in payloads
@@ -385,7 +387,7 @@ def test_start_failure_can_continue(bus: FakeBus) -> None:
     )
     device.open()
     try:
-        device.start_stimulus(DRV2605Stimulus(duration=50), wait=True)
+        device.start_stimuli([DRV2605Stimulus(duration=50)], wait=True)
         assert device.is_open
     finally:
         device.close()
@@ -402,9 +404,38 @@ def test_start_failure_can_raise(bus: FakeBus) -> None:
     device.open()
     try:
         with pytest.raises(RuntimeError, match="stimulus failed"):
-            device.start_stimulus(DRV2605Stimulus(duration=50), wait=True)
+            device.start_stimuli([DRV2605Stimulus(duration=50)], wait=True)
     finally:
         device.close()
+
+
+def test_worker_failure_stops_playback_before_close(
+    opened: DRV2605, bus: FakeBus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_wait(_stimulus: DRV2605Stimulus) -> bool:
+        assert bus._read(REG_MODE) == MODE_RTP
+        raise ValueError("worker failed while playing")
+
+    monkeypatch.setattr(DRV2605Stimulus, "wait_state_end", fail_wait)
+    with pytest.raises(RuntimeError, match="stimulus failed") as failure:
+        opened.start_stimuli([DRV2605Stimulus(duration=50)], wait=True)
+    assert str(failure.value.__cause__) == "worker failed while playing"
+    assert bus._read(REG_MODE) == MODE_STANDBY
+
+
+def test_driver_rejects_multiple_and_overlapping_effects(opened: DRV2605) -> None:
+    first = DRV2605Stimulus(pre_delay=10000, duration=50)
+    second = DRV2605Stimulus(duration=50)
+    with pytest.raises(ValueError, match="one motor effect"):
+        opened.start_stimuli([first, second])
+    assert not opened.stimulus_running
+
+    opened.start_stimuli([first])
+    with pytest.raises(RuntimeError, match="already running"):
+        opened.start_stimuli([second])
+    assert first.running
+    assert not second.running
+    opened.stop_stimulus()
 
 
 def test_auto_calibration_reads_the_result(bus: FakeBus) -> None:
@@ -497,8 +528,11 @@ def test_source_records_edges(bus: FakeBus) -> None:
     source = DRV2605Source(name="drv2605", i2c=bus, ftdi_latency_ms=None)
     source.open()
     try:
-        source._on_stimulus(DRV2605Stimulus(drive_voltage=2.0, duration=50))
+        stimulus = DRV2605Stimulus(drive_voltage=2.0, duration=50)
+        assert source.start_trial(Trial(stimuli=stimulus))
+        assert source.wait()
         assert source._buffer_idx == 4
+        assert bus._read(REG_MODE) == MODE_INTERNAL_TRIGGER
         rows = source._buffer[:4]
         assert rows.dtype.names == (
             "timestamp",
@@ -548,16 +582,16 @@ def test_source_drains_a_late_last_edge(bus: FakeBus) -> None:
     assert isinstance(device, DRV2605)
     order: list[str] = []
     start_capture = device.start_capture
-    start_stimulus = device.start_stimulus
+    start_stimuli = device.start_stimuli
     original = device.read_sample
 
     def armed_capture() -> None:
         order.append("capture")
         start_capture()
 
-    def armed_stimulus(stimulus: Any, *, wait: bool = False) -> None:
+    def armed_stimuli(stimuli: Sequence[BaseStimulus], *, wait: bool = False) -> None:
         order.append("stimulus")
-        start_stimulus(stimulus, wait=wait)
+        start_stimuli(stimuli, wait=wait)
 
     def read_sample(timeout: float | None = None) -> Any:
         if device.stimulus_running:
@@ -565,10 +599,10 @@ def test_source_drains_a_late_last_edge(bus: FakeBus) -> None:
         return original(timeout)
 
     object.__setattr__(device, "start_capture", armed_capture)
-    object.__setattr__(device, "start_stimulus", armed_stimulus)
+    object.__setattr__(device, "start_stimuli", armed_stimuli)
     object.__setattr__(device, "read_sample", read_sample)
     try:
-        source._on_stimulus(DRV2605Stimulus(drive_voltage=2.0, duration=50))
+        source._on_stimuli([DRV2605Stimulus(drive_voltage=2.0, duration=50)])
         rows = source._buffer[:4]
         assert order == ["capture", "stimulus"]
         assert source._buffer_idx == 4
@@ -578,7 +612,7 @@ def test_source_drains_a_late_last_edge(bus: FakeBus) -> None:
         assert not device.is_capturing
     finally:
         object.__setattr__(device, "start_capture", start_capture)
-        object.__setattr__(device, "start_stimulus", start_stimulus)
+        object.__setattr__(device, "start_stimuli", start_stimuli)
         object.__setattr__(device, "read_sample", original)
         source.close()
 
@@ -594,7 +628,7 @@ def test_source_keeps_the_last_edge_in_a_small_buffer(bus: FakeBus) -> None:
     try:
         device = source.device
         assert isinstance(device, DRV2605)
-        source._on_stimulus(DRV2605Stimulus(drive_voltage=2.0, duration=50))
+        source._on_stimuli([DRV2605Stimulus(drive_voltage=2.0, duration=50)])
         assert source._buffer_idx == 4
         assert float(source._buffer[0]["drive_voltage"]) == pytest.approx(0.0)
         assert int(source._buffer[0]["drive_value"]) == 0

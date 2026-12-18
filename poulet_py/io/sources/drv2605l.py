@@ -1,8 +1,9 @@
 try:
+    from collections.abc import Sequence
     from typing import Any
 
     from poulet_py import precise_sleep
-    from poulet_py.hardware import SAMPLE_SPEC, AcquisitionType, BaseStimulator
+    from poulet_py.hardware import SAMPLE_SPEC, AcquisitionType
     from poulet_py.hardware.stimulator.drv2605 import DRV2605, DRV2605CalibrationResult
     from poulet_py.hardware.stimulator.drv2605.registers import EDGE_FIELDS
     from poulet_py.io.sources.hardware import HardwareSource
@@ -118,38 +119,37 @@ class DRV2605Source(HardwareSource):
     def _get_sample_spec(self) -> SAMPLE_SPEC:
         return list(EDGE_FIELDS)
 
-    def _on_stimulus(self, stimulus: BaseStimulus) -> None:
-        """Run ``stimulus`` on the driver and copy each edge into this buffer.
+    def _on_stimuli(self, stimuli: Sequence[BaseStimulus]) -> None:
+        """Run the trial's motor effect and copy each edge into this buffer.
 
         Capture starts before the stimulus thread. Edges queued after that
         thread finishes are still copied.
 
         Parameters
         ----------
-        stimulus : BaseStimulus
-            Recorded when it is a :class:`DRV2605Stimulus`. Any other
-            stimulus is started on the driver and not copied into this buffer.
+        stimuli : Sequence[BaseStimulus]
+            Trial effects, with at most one :class:`DRV2605Stimulus`.
 
         Raises
         ------
         ValueError
-            If the driver is no longer set to finite acquisition.
+            If the driver is no longer set to finite acquisition or if the
+            trial contains multiple motor effects.
         """
         device = self.device
-        if not isinstance(device, BaseStimulator):
-            return
-        if not isinstance(stimulus, DRV2605Stimulus) or not isinstance(device, DRV2605):
-            device.start_stimulus(stimulus)
+        matching = [stimulus for stimulus in stimuli if isinstance(stimulus, DRV2605Stimulus)]
+        if not isinstance(device, DRV2605) or not matching:
             return
         _require_finite(device)
         device.start_capture()
         try:
-            device.start_stimulus(stimulus)
+            device.start_stimuli(matching)
             while device.stimulus_running:
                 if not self._take_edge(device):
                     precise_sleep(_EDGE_POLL_S)
             while self._take_edge(device):
                 continue
+            device.wait_stimulus()
         finally:
             if device.is_capturing:
                 device.stop_capture()

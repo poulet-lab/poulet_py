@@ -11,6 +11,7 @@ try:
     from dataclasses import dataclass
     from math import isclose, sqrt
     from queue import Empty, Queue
+    from threading import Lock
     from time import monotonic, monotonic_ns
     from typing import Any, Literal
 
@@ -252,6 +253,7 @@ class DRV2605(BaseHardware, BaseStimulator):
     _loop_code: int = PrivateAttr(default=0)
     _resonance_hz: float | None = PrivateAttr(default=None)
     _calibration: DRV2605CalibrationResult | None = PrivateAttr(default=None)
+    _submission_lock: Lock = PrivateAttr(default_factory=Lock)
 
     def __init__(self, i2c: Any | None = None, **data: Any) -> None:
         """Create a closed driver.
@@ -373,6 +375,29 @@ class DRV2605(BaseHardware, BaseStimulator):
             array([payload], dtype=_EDGE_DTYPE),
         )
 
+    def start_stimuli(self, stimuli: Sequence[BaseStimulus], *, wait: bool = False) -> None:
+        """Start at most one matching effect on this actuator.
+
+        Parameters
+        ----------
+        stimuli : Sequence[BaseStimulus]
+            Trial effects. Other stimulus types are ignored.
+        wait : bool, optional
+            Wait for the motor effect to finish and surface worker errors.
+        """
+        self._ensure_open()
+        matching = [stimulus for stimulus in stimuli if isinstance(stimulus, DRV2605Stimulus)]
+        if not matching:
+            return
+        if len(matching) > 1:
+            raise ValueError("DRV2605 supports one motor effect per trial.")
+        with self._submission_lock:
+            if self.stimulus_running:
+                raise RuntimeError("DRV2605 motor effect is already running.")
+            super().start_stimuli(matching)
+        if wait:
+            self.wait_stimulus()
+
     def _validate_stimulus(self, stimulus: BaseStimulus) -> DRV2605Stimulus | None:
         if isinstance(stimulus, DRV2605Stimulus):
             return stimulus
@@ -402,12 +427,17 @@ class DRV2605(BaseHardware, BaseStimulator):
         prepared = self._prepared
         if prepared is None:
             return
-        if not self._start_and_record(prepared):
-            return
-        interrupted = stimulus.wait_phase_end()
-        if not interrupted:
-            self._read_resonance_if_needed(prepared)
-        self._stop_and_record(prepared)
+        try:
+            if not self._start_and_record(prepared):
+                return
+            interrupted = stimulus.wait_state_end()
+            if not interrupted:
+                self._read_resonance_if_needed(prepared)
+            self._stop_and_record(prepared)
+        except Exception:
+            if self._mode != MODE_STANDBY:
+                self._emergency_stop()
+            raise
 
     def stop(self) -> None:
         """Put the driver in standby.
