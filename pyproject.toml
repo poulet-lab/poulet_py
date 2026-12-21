@@ -109,7 +109,7 @@ vis = [
   "darkdetect<=0.8.0",
   "dearpygui<=2.3.1",
   "numpy<=2.5.5",
-  "screeninfo<=0.8.1",
+  "screeninfo<=0.9.0",
 ]
 ## Main modules ##
 converters = ["poulet_py[seq]"]
