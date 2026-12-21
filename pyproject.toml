@@ -71,7 +71,7 @@ seq = [
 # Hardware
 camera = [
   "cv2_enumerate_cameras<=1.4.0",
-  "pypylon<=26.10",
+  "pypylon<=26.11",
   "opencv-python<=5.1.0.95",
   "numpy<=2.5.5",
   "pythonnet<=3.2.1; platform_system == 'Windows'",
