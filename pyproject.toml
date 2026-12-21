@@ -126,7 +126,7 @@ docs = [
   "pydata-sphinx-theme<=0.25.0",
   "sphinx-autodoc-typehints<=3.17.10",
   "ipython<=9.19.1",
-  "myst_parser<=5.2.0",
+  "myst_parser<=5.2.1",
 ]
 
 [tool.hatch.envs.docs]
