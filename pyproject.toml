@@ -62,7 +62,7 @@ artifacts = [
 # optional, define them on their corresponding module
 # Converters
 seq = [
-  "flirpy<=0.6.2",
+  "flirpy<=0.7.0",
   "zstandard<=0.26.0",
   "pandas<=3.1.2",
   "pillow<=13.0.0",
